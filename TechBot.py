@@ -17,7 +17,7 @@ from ddgs import DDGS
 
 logging.basicConfig(level=logging.INFO)
 
-# ---- .env (если файл есть; на хостинге переменные обычно уже заданы) ----
+# ---- .env ----
 env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -101,14 +101,12 @@ def normalize_preferences(category: str, preferences: str) -> str:
     cat = category.lower()
     parts = []
 
-    # --- Наушники ---
     if "наушник" in cat:
         if any(w in p for w in ["кейс", "кейсе", "футляр", "зарядк", "tws"]):
             parts.append("TWS наушники вкладыши с зарядным кейсом")
         elif "беспроводн" in p:
             parts.append("беспроводные наушники")
 
-    # --- Видеокарты ---
     if "видеокарт" in cat or "gpu" in cat:
         if "nvidia" in p or "нвидиа" in p:
             parts.append("GeForce RTX")
@@ -117,7 +115,6 @@ def normalize_preferences(category: str, preferences: str) -> str:
         if "игров" in p or "фпс" in p or "fps" in p:
             parts.append("игровая")
 
-    # --- Смартфоны / ноутбуки ---
     if "смартфон" in cat or "телефон" in cat:
         if "samsung" in p or "самсунг" in p:
             parts.append("Samsung")
@@ -133,10 +130,7 @@ def normalize_preferences(category: str, preferences: str) -> str:
 
 
 async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
-    """
-    Достаёт карточки товаров из публичной поисковой выдачи DNS.
-    Возвращает список {title, url, price}.
-    """
+    """Парсит публичную поисковую выдачу DNS: карточки + цены."""
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -147,7 +141,7 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
             r = await client.get(url, headers=headers)
         if r.status_code != 200:
-            logging.warning("DNS search status %s", r.status_code)
+            logging.warning("DNS status %s", r.status_code)
             return []
 
         text = r.text
@@ -172,70 +166,59 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
 
 async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
     """
-    Сначала пробуем DNS-парсинг (если выбран DNS или любой).
-    Потом DDG для остальных магазинов.
-    Возвращает (контекст_для_промпта, есть_ли_товары).
+    Возвращает (контекст, есть_ли_товары).
+    DNS — через парсер. Ozon/Маркет — без DDG-категорий (сразу ссылки на поиск).
+    Для 'any' — пробуем DNS, если пусто, отдаём ссылки.
     """
-    # 1) DNS парсинг
+    # 1) DNS
     if store_code in ("dns", "any"):
         q = f"{category} {preferences}".strip()
         dns_items = await dns_search_products(q)
         if dns_items:
-            lines = []
-            for it in dns_items:
-                lines.append(
-                    f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}"
-                )
+            lines = [
+                f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}"
+                for it in dns_items
+            ]
             return "\n".join(lines), True
 
-    # 2) DDG для Ozon / Яндекс Маркета / any
-    site = {
-        "dns": "dns-shop.ru",
-        "ozon": "ozon.ru",
-        "ym": "market.yandex.ru",
-        "any": "",
-    }.get(store_code, "")
-
-    base = f"{category} {preferences}".strip()
-    queries = []
-    if site:
-        queries.append(f"{base} site:{site} купить")
-        queries.append(f"{base} site:{site} цена")
-    else:
-        queries.append(f"{base} купить ozon.ru")
-        queries.append(f"{base} market.yandex.ru")
-
-    seen = set()
-    cards, others = [], []
-
-    def _search(q):
-        with DDGS() as ddgs:
-            return list(ddgs.text(q, max_results=8))
-
-    for q in queries:
-        try:
-            results = await asyncio.to_thread(_search, q)
-        except Exception as e:
-            logging.warning("DDG ошибка (%s): %s", q, e)
-            continue
-        for r in results:
-            href = r.get("href", "")
-            if not href or href in seen:
-                continue
-            seen.add(href)
-            low = href.lower()
-            title = r.get("title", "")
-            body = (r.get("body", "") or "")[:250]
-            item = f"- {title}\n  URL: {href}\n  {body}"
-            if "/product" in low or "product--" in low or "/goods/" in low:
-                cards.append(item)
-            else:
-                others.append(item)
-
-    all_items = cards + others
-    if not all_items:
+    # 2) Для any после пустого DNS — не идём в DDG за категориями
+    if store_code in ("any", "ozon", "ym"):
         return "", False
-    return "\n".join(all_items[:10]), bool(cards or others)
+
+    # fallback: если выбран dns, но парсер пуст — DDG по site:dns-shop.ru
+    if store_code == "dns":
+        base = f"{category} {preferences}".strip()
+        queries = [f"{base} site:dns-shop.ru купить", f"{base} site:dns-shop.ru цена"]
+
+        seen = set()
+        items = []
+
+        def _search(q):
+            with DDGS() as ddgs:
+                return list(ddgs.text(q, max_results=8))
+
+        for q in queries:
+            try:
+                results = await asyncio.to_thread(_search, q)
+            except Exception as e:
+                logging.warning("DDG ошибка (%s): %s", q, e)
+                continue
+            for r in results:
+                href = r.get("href", "")
+                if not href or href in seen:
+                    continue
+                seen.add(href)
+                low = href.lower()
+                if "/product" not in low:
+                    continue
+                title = r.get("title", "")
+                body = (r.get("body", "") or "")[:200]
+                items.append(f"- {title}\n  URL: {href}\n  {body}")
+
+        if items:
+            return "\n".join(items[:10]), True
+
+    return "", False
 
 
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
@@ -258,14 +241,47 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
         q_enc = quote(q)
         links = (
-            f"<b>Точных карточек товаров в поиске не нашлось.</b>\n"
+            f"<b>Карточек товаров в поиске не нашлось — но вот конкретные модели под твой бюджет.</b>\n"
             f"<i>Запрос: {html.escape(q)}</i>\n\n"
-            f"Попробуй посмотреть напрямую:\n"
-            f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
-            f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
-            f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
         )
-        return split_text(links, TELEGRAM_LIMIT)
+        # Отдаём модели с ориентировочными ценами от DeepSeek
+        fallback_prompt = f"""
+Ты — эксперт по технике. Назови 3–4 конкретные модели категории «{category}» в бюджете до {budget} ₽.
+Пожелания: {preferences if preferences else "нет"}.
+Магазин: {chosen_store}.
+
+ПРАВИЛА:
+1. Названия моделей — реальные и конкретные (не «Категория видеокарт»).
+2. Цену давай ориентировочным диапазоном (например, 25 000–30 000 ₽) с пометкой «ориентир».
+3. Для каждой модели — ссылка на поиск по магазину с фильтром:
+   DNS: https://www.dns-shop.ru/search/?q={quote(category + ' ' + (search_prefs or ''))}
+   Ozon: https://www.ozon.ru/search/?text={quote(category + ' ' + (search_prefs or ''))}
+   Яндекс Маркет: https://market.yandex.ru/search?text={quote(category + ' ' + (search_prefs or ''))}
+4. Формат (строго HTML):
+<b>1. Модель</b>
+<blockquote>Цена: <b>XX–XX XXX ₽</b> (ориентир) · {chosen_store}</blockquote>
+<i>Одно предложение, почему подходит.</i>
+<a href="ССЫЛКА">👉 Открыть поиск</a>
+5. Без длинных вступлений. Только HTML.
+"""
+        try:
+            response = await ai_client.chat.completions.create(
+                model="deepseek-chat",
+                messages=[
+                    {"role": "system", "content": "Ты кратко называешь реальные модели и ориентировочные цены. HTML."},
+                    {"role": "user", "content": fallback_prompt}
+                ],
+                temperature=0.3,
+                max_tokens=1200,
+            )
+            fallback_text = (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            fallback_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
+
+        full = links + fallback_text + (
+            "\n\n<i>Цены ориентировочные — проверяй актуальные на сайтах магазинов.</i>"
+        )
+        return split_text(full, TELEGRAM_LIMIT)
 
     prompt = f"""
 Ты — эксперт по технике. Выбери 3–4 ЛУЧШИХ товара строго из результатов поиска ниже.
@@ -283,22 +299,25 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 TWS-наушники с зарядным кейсом. Накладные и полноразмерные наушники ЗАПРЕЩЕНЫ.
 
 ПРАВИЛА:
-1. Цена — ТОЛЬКО из результатов выше. Если цены нет — пиши «Цена: уточняется».
-2. Ссылка — ТОЛЬКО из результатов выше.
-3. Формат каждого товара (строго HTML):
-<b>1. Название</b>
+1. Цена — из результатов, если там есть. Если цены нет — дай ориентировочный
+   диапазон по рынку РФ с пометкой «(ориентир)».
+2. Ссылка — из результатов, если это карточка товара. Если карточки нет — дай
+   ссылку на поиск по магазину с фильтром.
+3. НЕ выдавай заголовок категории за товар.
+4. Формат каждого товара (строго HTML):
+<b>1. Конкретная модель</b>
 <blockquote>Цена: <b>XX XXX ₽</b> · {chosen_store}</blockquote>
 <i>Одно короткое предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
-4. Без вступлений. В конце — одна строка итога.
-5. Только HTML-теги (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown.
+5. Без вступлений. В конце — одна строка итога.
+6. Только HTML-теги (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram, не выдумывай цены."},
+                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram, не выдумывай ссылки."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
