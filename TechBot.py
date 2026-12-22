@@ -45,19 +45,18 @@ search_tasks: dict[int, asyncio.Task] = {}
 NO_PREFS_WORDS = {"нет", "не важно", "неважно", "-", "без разницы", "любые", "любой"}
 GAMING_WORDS = {"игр", "игров", "фпс", "fps", "гейм", "геймплей", "киберспорт", "шутер", "cs", "dota"}
 
-# --- Реклама других ботов ---
 PROMO_TEXT = (
     "\n\n— — —\n"
     "🤖 <b>Наши другие боты:</b>\n"
-    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a> — скачивание видео из TikTok\n"
     "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a> — скачивание с Pinterest\n"
+    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a> — скачивание видео из TikTok\n"
     "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a> — музыка из VK"
 )
 
 PROMO_START = (
     "\n\n🤖 <b>Наши другие боты:</b>\n"
-    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a>\n"
     "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a>\n"
+    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a>\n"
     "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a>"
 )
 
@@ -166,6 +165,26 @@ def parse_price(price_str: str | None) -> int | None:
     return int(digits) if digits else None
 
 
+def extract_price_from_chunk(chunk: str) -> str | None:
+    """Пытается вытащить цену из чанка HTML в разных форматах DNS."""
+    # 1) 38 990 ₽ / 38990₽ / 38&nbsp;990 ₽
+    m = re.search(r'(\d[\d\s\u00a0]{2,})\s*₽', chunk)
+    if m:
+        return m.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
+
+    # 2) "price": 38990 или "price": "38990"
+    m = re.search(r'"price"\s*:\s*"?(\d{3,})"?', chunk, re.IGNORECASE)
+    if m:
+        return m.group(1) + " ₽"
+
+    # 3) data-price="38990"
+    m = re.search(r'data-price\s*=\s*["\']?(\d{3,})', chunk, re.IGNORECASE)
+    if m:
+        return m.group(1) + " ₽"
+
+    return None
+
+
 async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
@@ -187,100 +206,125 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
             if any(i["url"] == href for i in items):
                 continue
 
-            chunk = text[m.end():m.end() + 900]
+            chunk = text[m.end():m.end() + 1200]
             low_chunk = chunk.lower()
 
-            if ("нет в наличии" in low_chunk or "под заказ" in low_chunk
-                    or "out-of-stock" in low_chunk or "сообщить о поступлении" in low_chunk
-                    or "товар недоступен" in low_chunk):
+            if ("нет в наличии" in low_chunk or "out-of-stock" in low_chunk
+                    or "сообщить о поступлении" in low_chunk or "товар недоступен" in low_chunk):
                 continue
 
-            if "купить" not in low_chunk and "в корзину" not in low_chunk:
-                continue
-
-            pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
-            price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
-            if not price_str:
-                continue
-
+            price_str = extract_price_from_chunk(chunk)
             price_val = parse_price(price_str)
             if price_val is None or price_val > budget:
                 continue
 
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
+            if title == "Товар DNS":
+                # попробуем title из <a ... title="...">
+                tm2 = re.search(r'<a[^>]+title="([^"]+)"', chunk)
+                if tm2:
+                    title = tm2.group(1).strip()
 
             items.append({"title": title, "url": href, "price": price_str})
             if len(items) >= max_items:
                 break
+
+        logging.info("DNS parser: query=%r found=%d", query, len(items))
         return items
     except Exception as e:
         logging.warning("DNS парсинг ошибка: %s", e)
         return []
 
 
-async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
-    if store_code in ("dns", "any"):
-        q = f"{category} {preferences}".strip()
-        dns_items = await dns_search_products(q, budget)
-        if dns_items:
-            lines = []
-            for it in dns_items:
-                lines.append(
-                    f"- {it['title']}\n"
-                    f"  URL: {it['url']}\n"
-                    f"  Цена: {it['price']}\n"
-                    f"  Наличие: в наличии"
-                )
-            return "\n".join(lines), True
+async def ddg_search_products(category: str, preferences: str, budget: int, site: str, max_items: int = 8) -> list[dict]:
+    """Ищет карточки через DDG, пытается достать цену из сниппета. Если цены нет — берёт как «уточняется»."""
+    base = f"{category} {preferences}".strip()
+    queries = []
+    if site:
+        queries.append(f"{base} купить site:{site}")
+        queries.append(f"{base} цена site:{site}")
+    else:
+        queries.append(f"{base} купить dns-shop.ru")
+        queries.append(f"{base} цена ozon.ru")
+        queries.append(f"{base} market.yandex.ru")
 
-    if store_code in ("any", "ozon", "ym"):
-        return "", False
+    seen = set()
+    items = []
 
-    if store_code == "dns":
-        base = f"{category} {preferences}".strip()
-        queries = [f"{base} site:dns-shop.ru купить", f"{base} site:dns-shop.ru цена"]
+    def _search(q):
+        with DDGS() as ddgs:
+            return list(ddgs.text(q, max_results=10))
 
-        seen = set()
-        items = []
-
-        def _search(q):
-            with DDGS() as ddgs:
-                return list(ddgs.text(q, max_results=8))
-
-        for q in queries:
-            try:
-                results = await asyncio.to_thread(_search, q)
-            except Exception as e:
-                logging.warning("DDG ошибка (%s): %s", q, e)
+    for q in queries:
+        try:
+            results = await asyncio.to_thread(_search, q)
+        except Exception as e:
+            logging.warning("DDG ошибка (%s): %s", q, e)
+            continue
+        for r in results:
+            href = r.get("href", "")
+            if not href or href in seen:
                 continue
-            for r in results:
-                href = r.get("href", "")
-                if not href or href in seen:
-                    continue
-                seen.add(href)
-                low = href.lower()
-                if "/product" not in low:
-                    continue
-                title = r.get("title", "")
-                body = (r.get("body", "") or "")[:200]
+            seen.add(href)
+            low = href.lower()
+            if "/product" not in low and "/goods/" not in low and "product--" not in low:
+                continue
 
-                pm = re.search(r'(\d[\d\s]{3,})\s*(?:₽|руб)', body)
-                price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
-                if not price_str:
-                    continue
+            title = r.get("title", "")
+            body = (r.get("body", "") or "")
+            pm = re.search(r'(\d[\d\s\u00a0]{3,})\s*(?:₽|руб)', body)
+            price_str = None
+            if pm:
+                price_str = pm.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
                 price_val = parse_price(price_str)
                 if price_val is None or price_val > budget:
                     continue
 
-                items.append(
-                    f"- {title}\n  URL: {href}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке"
-                )
+            items.append({
+                "title": title,
+                "url": href,
+                "price": price_str,
+                "in_stock": "уточняй по ссылке",
+            })
+            if len(items) >= max_items:
+                break
+        if len(items) >= max_items:
+            break
 
-        if items:
-            return "\n".join(items[:10]), True
+    logging.info("DDG parser: site=%r found=%d", site, len(items))
+    return items
 
-    return "", False
+
+async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
+    site = {
+        "dns": "dns-shop.ru",
+        "ozon": "ozon.ru",
+        "ym": "market.yandex.ru",
+        "any": "",
+    }.get(store_code, "")
+
+    items = []
+
+    # 1) Для DNS/any сначала пробуем прямой парсер DNS
+    if store_code in ("dns", "any"):
+        q = f"{category} {preferences}".strip()
+        dns_items = await dns_search_products(q, budget)
+        if dns_items:
+            for it in dns_items:
+                items.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}\n  Наличие: в наличии")
+
+    # 2) Если ничего нет — DDG (для выбранного магазина или any)
+    if not items:
+        ddg_items = await ddg_search_products(category, preferences, budget, site)
+        for it in ddg_items:
+            price_str = it["price"] if it["price"] else "цена уточняется"
+            items.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке")
+
+    if not items:
+        return "", False
+
+    return "\n".join(items[:10]), True
 
 
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
