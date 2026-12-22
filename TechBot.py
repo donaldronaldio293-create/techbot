@@ -178,6 +178,51 @@ def extract_price_from_chunk(chunk: str) -> str | None:
     return None
 
 
+async def fetch_product_price_and_stock(url: str) -> tuple[str | None, bool]:
+    """
+    Заходит на карточку товара DNS и достаёт цену + наличие.
+    Возвращает (price_str | None, in_stock).
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            r = await client.get(url, headers=headers)
+        if r.status_code != 200:
+            return None, False
+        text = r.text
+        low = text.lower()
+
+        in_stock = not ("нет в наличии" in low or "товар недоступен" in low
+                        or "сообщить о поступлении" in low)
+
+        m = re.search(r'itemprop=["\']price["\'][^>]*content=["\'](\d+)["\']', text)
+        if not m:
+            m = re.search(r'content=["\'](\d+)["\'][^>]*itemprop=["\']price["\']', text)
+        if m:
+            return m.group(1) + " ₽", in_stock
+
+        m = re.search(r'"price"\s*:\s*"?(\d{3,})"?', text, re.IGNORECASE)
+        if m:
+            return m.group(1) + " ₽", in_stock
+
+        m = re.search(r'data-price\s*=\s*["\']?(\d{3,})', text, re.IGNORECASE)
+        if m:
+            return m.group(1) + " ₽", in_stock
+
+        m = re.search(r'(\d[\d\s\u00a0]{2,})\s*₽', text)
+        if m:
+            return m.group(1).replace("\u00a0", "").replace(" ", "") + " ₽", in_stock
+
+        return None, in_stock
+    except Exception as e:
+        logging.warning("fetch_product_price_and_stock ошибка %s: %s", url, e)
+        return None, False
+
+
 async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}&order=price-asc"
     headers = {
@@ -193,36 +238,43 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
             return []
 
         text = r.text
-        items = []
+        candidates = []
+        seen = set()
         for m in re.finditer(r'href="(/product/[^"]+)"', text):
             href = "https://www.dns-shop.ru" + m.group(1)
-            if any(i["url"] == href for i in items):
+            if href in seen:
                 continue
-
+            seen.add(href)
             chunk = text[m.end():m.end() + 1200]
-            low_chunk = chunk.lower()
-
-            if ("нет в наличии" in low_chunk or "out-of-stock" in low_chunk
-                    or "сообщить о поступлении" in low_chunk or "товар недоступен" in low_chunk):
-                continue
-
-            price_str = extract_price_from_chunk(chunk)
-            price_val = parse_price(price_str)
-            if price_val is None or price_val > budget:
-                continue
-
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
             if title == "Товар DNS":
                 tm2 = re.search(r'<a[^>]+title="([^"]+)"', chunk)
                 if tm2:
                     title = tm2.group(1).strip()
+            candidates.append({"title": title, "url": href})
+            if len(candidates) >= max_items * 2:
+                break
 
-            items.append({"title": title, "url": href, "price": price_str})
+        if not candidates:
+            logging.info("DNS parser: query=%r no product links", query)
+            return []
+
+        tasks = [fetch_product_price_and_stock(c["url"]) for c in candidates]
+        results = await asyncio.gather(*tasks)
+
+        items = []
+        for c, (price_str, in_stock) in zip(candidates, results):
+            if not in_stock:
+                continue
+            price_val = parse_price(price_str)
+            if price_val is None or price_val > budget:
+                continue
+            items.append({"title": c["title"], "url": c["url"], "price": price_str})
             if len(items) >= max_items:
                 break
 
-        logging.info("DNS parser: query=%r found=%d", query, len(items))
+        logging.info("DNS parser: query=%r candidates=%d found=%d", query, len(candidates), len(items))
         return items
     except Exception as e:
         logging.warning("DNS парсинг ошибка: %s", e)
@@ -265,12 +317,12 @@ async def ddg_search_products(category: str, preferences: str, budget: int, site
             title = r.get("title", "")
             body = (r.get("body", "") or "")
             pm = re.search(r'(\d[\d\s\u00a0]{3,})\s*(?:₽|руб)', body)
-            price_str = None
-            if pm:
-                price_str = pm.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
-                price_val = parse_price(price_str)
-                if price_val is None or price_val > budget:
-                    continue
+            if not pm:
+                continue
+            price_str = pm.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
+            price_val = parse_price(price_str)
+            if price_val is None or price_val > budget:
+                continue
 
             items.append({
                 "title": title,
@@ -308,9 +360,8 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     if not items:
         ddg_items = await ddg_search_products(category, preferences, budget, site)
         for it in ddg_items:
-            price_str = it["price"] if it["price"] else "цена уточняется"
             items.append(
-                f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке"
+                f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}\n  Наличие: уточняй по ссылке"
             )
 
     if not items:
@@ -360,7 +411,9 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Магазин: {chosen_store}.
 
 ПРАВИЛА:
-1. Только реальные конкретные модели. НИКАКИХ «Категория ...».
+1. Только реальные конкретные модели, которые реально стоят НЕ ДОРОЖЕ {budget} ₽ на рынке РФ.
+   НЕ предлагай i9-14900K или Ryzen 9 9950X3D при бюджете 10000 ₽ — они стоят в разы дороже.
+   Если не уверен в цене — выбери более простые/дешёвые модели (например, для 10к — Ryzen 5 5500/5600, i3-12100F, i5-10400F).
 2. НЕ пиши цены вообще — просто перечисли модели и коротко (1 предложение), почему подходит.
 3. НЕ пиши «в наличии».
 4. Формат (строго HTML):
@@ -373,7 +426,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             response = await ai_client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": "Ты называешь реальные модели без цен. HTML."},
+                    {"role": "system", "content": f"Ты называешь реальные модели, которые точно укладываются в бюджет до {budget} ₽. HTML."},
                     {"role": "user", "content": fallback_prompt}
                 ],
                 temperature=0.3,
@@ -413,9 +466,8 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Если просят «в кейсе» / «TWS» / «вкладыши» — только TWS-наушники с кейсом.
 
 ПРАВИЛА:
-1. ЦЕНА: бери ТОЛЬКО из результатов поиска. Если у товара в результатах нет цены —
-   пиши «Цена: уточняется на сайте», НЕ придумывай цифру и НЕ подставляй бюджет.
-   Диапазоны «от…до» и «ориентир» ЗАПРЕЩЕНЫ.
+1. ЦЕНА: бери ТОЛЬКО из результатов поиска. Если у товара в результатах НЕТ цены —
+   НЕ предлагай этот товар вообще (он не прошёл фильтр).
 2. Бюджет до {budget} ₽ — ЖЁСТКИЙ. Если в результатах цена выше {budget} ₽ —
    НЕ предлагай этот товар.
 3. Наличие: если в результатах указано «в наличии» — пиши «Наличие: в наличии»;
