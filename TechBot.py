@@ -110,22 +110,23 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     }.get(store_code, "")
 
     base = " ".join(p for p in [category, preferences] if p).strip()
-    queries = [
-        f"{base} купить {site}".strip(),
-        f"{base} цена {budget} {site}".strip(),
-        f"{base} RTX site:{site}" if site else f"{base} купить",
-    ]
+    # Дополнительно подсказываем поисковику, что нам нужны карточки товаров
+    queries = []
     if site:
-        queries.append(f"site:{site} {base} отзывы")
+        queries.append(f"купить {base} site:{site} product")
+        queries.append(f"{base} цена отзывы site:{site}")
+    else:
+        queries.append(f"купить {base} dns-shop ozon price product")
+        queries.append(f"{base} цена купить")
 
     seen = set()
     lines = []
 
     def _search(q):
         with DDGS() as ddgs:
-            return list(ddgs.text(q, max_results=8))
+            return list(ddgs.text(q, max_results=10))
 
-    for q in queries[:3]:
+    for q in queries:
         try:
             results = await asyncio.to_thread(_search, q)
         except Exception as e:
@@ -138,16 +139,21 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
                 continue
             seen.add(href)
 
-            # Отбрасываем явные каталоги/категории, оставляем карточки товаров
             low = href.lower()
+            # Оставляем только карточки товаров, выкидываем каталоги
             if "/catalog/" in low and "/product/" not in low:
                 continue
             if "/category/" in low and "/product/" not in low:
                 continue
+            if not any(x in low for x in ["/product", "product--"]):
+                continue
 
             title = r.get("title", "")
-            body = (r.get("body", "") or "")[:200]
-            lines.append(f"- {title}\n  {href}\n  {body}")
+            body = (r.get("body", "") or "")[:250]
+            lines.append(f"- {title}\n  URL: {href}\n  {body}")
+
+    if not lines:
+        return ""
 
     return "\n".join(lines[:10])
 
@@ -166,11 +172,9 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     chosen_store = store_names.get(store_code, "любой магазин")
 
     search_context = await web_search_products(category, preferences, budget, store_code)
-    if not search_context:
-        search_context = "Точных карточек товаров в поиске не найдено."
 
     prompt = f"""
-Ты — подборщик техники. Дай 3–5 конкретных товаров строго из результатов поиска ниже.
+Ты — эксперт по технике. Твоя задача — выбрать 3–4 ЛУЧШИХ товара из результатов поиска ниже и красиво оформить их для Telegram (HTML).
 
 Параметры:
 Категория: {category}
@@ -179,35 +183,35 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Магазин: {chosen_store}
 
 Результаты поиска (ссылки и сниппеты):
-{search_context}
+{search_context if search_context else "Точных карточек не найдено."}
 
-Жёсткие правила:
-1. Бери ТОЛЬКО товары из списка выше. Не добавляй модели, которых там нет.
-2. Ссылка ОБЯЗАНА вести на карточку товара (URL содержит /product/ у DNS/Ozon
-   или /product--... у Яндекс Маркета). Ссылки на /catalog/ и /category/ ЗАПРЕЩЕНЫ.
-3. Указывай конкретную цену из сниппета. Если цены нет — напиши «цена не указана»
-   и НЕ придумывай диапазон.
-4. Формат каждого пункта (строго 3 строки):
-   <b>Модель</b> — Цена ₽
-   Магазин: {chosen_store}
-   <a href="ССЫЛКА">Открыть товар</a>
-5. Никаких длинных обоснований, вступлений, разделов «Важное уточнение» и «Итог».
-   Максимум 1 короткая фраза после списка, если реально нужно предупредить.
-6. Если в результатах нет ни одной карточки товара — ответь ровно так:
-   «Не нашёл конкретных карточек товаров. Вот поиск по каталогу: ССЫЛКА»
-   (одна ссылка на каталог, без списка моделей и без выдумок).
-7. Ответ — HTML (<b>, <a href="...">), без Markdown.
+КРИТИЧЕСКИЕ ПРАВИЛА:
+1. ЦЕНА: Бери цену ТОЛЬКО из сниппетов выше. Если в сниппете цены нет — не выдумывай диапазон «ориентировочно 2 000–3 000». Пиши «Цена: уточняется на сайте». НИКАКИХ выдуманных цен!
+2. ССЫЛКА: Бери ссылку ТОЛЬКО из результатов выше. Если это не ссылка на карточку товара (/product/... или product--...), НЕ используй её как ссылку на товар. Лучше оставь одну ссылку на поиск по магазину, если карточек нет.
+3. НИКАКОГО МОДЕЛЬНОГО РЯДА: не пиши «Realme Buds T110 / T300» — выбирай один конкретный товар.
+4. Если в результатах нет карточек товаров — ответь ровно 1 абзацем: «Не нашёл конкретных карточек товаров в поиске. Вот ссылка на каталог: <a href="...">открыть каталог</a>». Никаких списков моделей и выдуманных цен.
+
+Формат каждого товара (строго HTML, для parse_mode="HTML"):
+<b>1. Название товара</b>
+<blockquote>Цена: <b>XX XXX ₽</b> · Магазин: {chosen_store}</blockquote>
+<i>Кратко (1 предложение), почему подходит именно этот вариант под запрос пользователя.</i>
+<a href="ССЫЛКА">👉 Открыть товар</a>
+
+Разделяй товары пустой строкой. В конце — одна короткая строка с итогом жирным:
+<blockquote>💡 <b>Итог:</b> Лучший выбор — [модель] за [цена].</blockquote>
+
+Пиши только HTML (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown (**, __, []()). Без вступлений вроде «Вот подборка».
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Ты кратко выдаёшь конкретные товары с прямыми ссылками. Без воды."},
+                {"role": "system", "content": "Ты оформляешь ответ строго в HTML-тегах Telegram и не выдумываешь цены."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
-            max_tokens=1200,
+            max_tokens=1500,
         )
         text = (response.choices[0].message.content or "").strip()
         if not text:
