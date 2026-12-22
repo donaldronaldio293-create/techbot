@@ -101,27 +101,55 @@ def store_site_filter(store_code: str) -> str:
     }.get(store_code, "")
 
 
-async def web_search(query: str, max_results: int = 6) -> str:
-    def _search():
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=max_results))
+async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> str:
+    site = {
+        "dns": "dns-shop.ru",
+        "ozon": "ozon.ru",
+        "ym": "market.yandex.ru",
+        "any": "",
+    }.get(store_code, "")
 
-    try:
-        results = await asyncio.to_thread(_search)
-    except Exception as e:
-        logging.warning("DDG ошибка: %s", e)
-        return ""
+    base = " ".join(p for p in [category, preferences] if p).strip()
+    queries = [
+        f"{base} купить {site}".strip(),
+        f"{base} цена {budget} {site}".strip(),
+        f"{base} RTX site:{site}" if site else f"{base} купить",
+    ]
+    if site:
+        queries.append(f"site:{site} {base} отзывы")
 
-    if not results:
-        return ""
-
+    seen = set()
     lines = []
-    for r in results:
-        title = r.get("title", "")
-        href = r.get("href", "")
-        body = (r.get("body", "") or "")[:300]
-        lines.append(f"- {title}\n  {href}\n  {body}")
-    return "\n".join(lines)
+
+    def _search(q):
+        with DDGS() as ddgs:
+            return list(ddgs.text(q, max_results=8))
+
+    for q in queries[:3]:
+        try:
+            results = await asyncio.to_thread(_search, q)
+        except Exception as e:
+            logging.warning("DDG ошибка (%s): %s", q, e)
+            continue
+
+        for r in results:
+            href = r.get("href", "")
+            if not href or href in seen:
+                continue
+            seen.add(href)
+
+            # Отбрасываем явные каталоги/категории, оставляем карточки товаров
+            low = href.lower()
+            if "/catalog/" in low and "/product/" not in low:
+                continue
+            if "/category/" in low and "/product/" not in low:
+                continue
+
+            title = r.get("title", "")
+            body = (r.get("body", "") or "")[:200]
+            lines.append(f"- {title}\n  {href}\n  {body}")
+
+    return "\n".join(lines[:10])
 
 
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
@@ -130,87 +158,71 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     preferences = clean_preferences(user_data.get("preferences", ""))
 
     store_names = {
-        "dns": "DNS (dns-shop.ru)",
-        "ozon": "Ozon (ozon.ru)",
-        "ym": "Яндекс Маркет (market.yandex.ru)",
-        "any": "любой из магазинов: DNS, Ozon, Яндекс Маркет"
+        "dns": "DNS",
+        "ozon": "Ozon",
+        "ym": "Яндекс Маркет",
+        "any": "любой магазин"
     }
     chosen_store = store_names.get(store_code, "любой магазин")
 
-    site_filter = store_site_filter(store_code)
-
-    # 1) Поиск с учётом магазина
-    query_main = " ".join(
-        p for p in [category, preferences, f"до {budget} рублей", site_filter] if p
-    ).strip()
-    search_context = await web_search(query_main, max_results=6)
-
-    # 2) Fallback: если по site: пусто — ищем без фильтра
-    if not search_context and site_filter:
-        query_fallback = " ".join(
-            p for p in [category, preferences, f"до {budget} рублей", "DNS Ozon Яндекс Маркет"] if p
-        ).strip()
-        search_context = await web_search(query_fallback, max_results=6)
-
+    search_context = await web_search_products(category, preferences, budget, store_code)
     if not search_context:
-        search_context = "Поиск не дал результатов."
+        search_context = "Точных карточек товаров в поиске не найдено."
 
     prompt = f"""
-Ты — эксперт по подбору потребительской техники. Подбери 3–5 лучших вариантов.
+Ты — подборщик техники. Дай 3–5 конкретных товаров строго из результатов поиска ниже.
 
+Параметры:
 Категория: {category}
-Максимальный бюджет: {budget} рублей
-Пожелания пользователя: {preferences if preferences else "нет особых пожеланий"}
-Приоритетный магазин: {chosen_store}
+Бюджет: до {budget} ₽
+Пожелания: {preferences if preferences else "нет"}
+Магазин: {chosen_store}
 
-Результаты актуального поиска в интернете (используй их для цен и ссылок):
+Результаты поиска (ссылки и сниппеты):
 {search_context}
 
-Правила:
-• Учитывай все пожелания (бренд, задачи, требования).
-  Если пожелание противоречит бюджету — предупреди и предложи альтернативу.
-• Лимит цены: не дороже {budget} ₽. Превышение до 2000 ₽ допустимо только
-  для явно лучшего варианта — пометь «+X ₽ к бюджету».
-  Всё дороже {budget + 2000} ₽ не предлагать.
-• Бери цены и ссылки ТОЛЬКО из результатов поиска выше. Не выдумывай ссылки.
-  Если по магазину нет данных — так и напиши.
-• Для каждого варианта: название, обоснование, цена, магазин, ссылка.
-• Если в другом магазине та же модель дешевле — вынеси в блок
-  «⚠️ Выгоднее в другом месте».
-• В конце — итог: какой вариант лучший и почему.
-• Формат ответа: строго HTML-теги для Telegram (<b>, <i>, <a href="...">).
-  Не используй Markdown (**жирный**, [текст](url)).
-• До ~3500 символов, русский язык.
+Жёсткие правила:
+1. Бери ТОЛЬКО товары из списка выше. Не добавляй модели, которых там нет.
+2. Ссылка ОБЯЗАНА вести на карточку товара (URL содержит /product/ у DNS/Ozon
+   или /product--... у Яндекс Маркета). Ссылки на /catalog/ и /category/ ЗАПРЕЩЕНЫ.
+3. Указывай конкретную цену из сниппета. Если цены нет — напиши «цена не указана»
+   и НЕ придумывай диапазон.
+4. Формат каждого пункта (строго 3 строки):
+   <b>Модель</b> — Цена ₽
+   Магазин: {chosen_store}
+   <a href="ССЫЛКА">Открыть товар</a>
+5. Никаких длинных обоснований, вступлений, разделов «Важное уточнение» и «Итог».
+   Максимум 1 короткая фраза после списка, если реально нужно предупредить.
+6. Если в результатах нет ни одной карточки товара — ответь ровно так:
+   «Не нашёл конкретных карточек товаров. Вот поиск по каталогу: ССЫЛКА»
+   (одна ссылка на каталог, без списка моделей и без выдумок).
+7. Ответ — HTML (<b>, <a href="...">), без Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Ты помощник по подбору техники. Отвечай по-русски, используй HTML-теги."},
+                {"role": "system", "content": "Ты кратко выдаёшь конкретные товары с прямыми ссылками. Без воды."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.4,
-            max_tokens=1500,
+            temperature=0.2,
+            max_tokens=1200,
         )
         text = (response.choices[0].message.content or "").strip()
         if not text:
             text = "Не удалось получить ответ от модели."
-
     except Exception as e:
         msg = str(e)
-        if "429" in msg or "rate limit" in msg.lower() or "quota" in msg.lower():
-            logging.warning("Лимит DeepSeek: %s", msg)
-            text = "⚠️ Лимит запросов к ИИ временно исчерпан. Попробуй позже."
-        elif "401" in msg or "invalid" in msg.lower() or "unauthorized" in msg.lower():
-            logging.error("Ключ DeepSeek: %s", msg)
-            text = "⚠️ Проблема с API-ключом. Проверь DEEPSEEK_API_KEY."
-        elif "402" in msg or "insufficient" in msg.lower():
-            logging.error("Баланс DeepSeek: %s", msg)
+        if "402" in msg or "insufficient" in msg.lower():
             text = "⚠️ Недостаточно средств на балансе DeepSeek."
+        elif "401" in msg or "unauthorized" in msg.lower():
+            text = "⚠️ Проблема с API-ключом."
+        elif "429" in msg or "rate limit" in msg.lower():
+            text = "⚠️ Лимит запросов, попробуй позже."
         else:
             logging.exception("Ошибка DeepSeek")
-            text = f"⚠️ Произошла ошибка при поиске: {html.escape(str(e))}"
+            text = f"⚠️ Ошибка поиска: {html.escape(str(e))}"
 
     return split_text(text, TELEGRAM_LIMIT)
 
@@ -247,6 +259,7 @@ async def cmd_start(message: Message):
         "Нажми кнопку ниже, чтобы начать подбор, или используй /help.",
         reply_markup=kb
     )
+
 
 
 @dp.message(Command("help"))
