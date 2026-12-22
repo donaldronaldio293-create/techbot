@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from ddgs import DDGS
 
 logging.basicConfig(level=logging.INFO)
 
-# ---- .env (если есть; на хостинге переменные обычно уже заданы) ----
+# ---- .env (если файл есть; на хостинге переменные обычно уже заданы) ----
 env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -38,6 +39,8 @@ ai_client = AsyncOpenAI(
 
 TELEGRAM_LIMIT = 4096
 search_tasks: dict[int, asyncio.Task] = {}
+
+NO_PREFS_WORDS = {"нет", "не важно", "неважно", "-", "без разницы", "любые", "любой"}
 
 
 class SearchStates(StatesGroup):
@@ -82,7 +85,22 @@ def split_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return parts
 
 
-# ---------- Поиск в вебе через DuckDuckGo ----------
+def clean_preferences(prefs: str) -> str:
+    p = (prefs or "").strip()
+    if p.lower() in NO_PREFS_WORDS:
+        return ""
+    return p
+
+
+def store_site_filter(store_code: str) -> str:
+    return {
+        "dns": "site:dns-shop.ru",
+        "ozon": "site:ozon.ru",
+        "ym": "site:market.yandex.ru",
+        "any": "",
+    }.get(store_code, "")
+
+
 async def web_search(query: str, max_results: int = 6) -> str:
     def _search():
         with DDGS() as ddgs:
@@ -92,10 +110,10 @@ async def web_search(query: str, max_results: int = 6) -> str:
         results = await asyncio.to_thread(_search)
     except Exception as e:
         logging.warning("DDG ошибка: %s", e)
-        return "Поиск временно недоступен."
+        return ""
 
     if not results:
-        return "Поиск не дал результатов."
+        return ""
 
     lines = []
     for r in results:
@@ -106,11 +124,10 @@ async def web_search(query: str, max_results: int = 6) -> str:
     return "\n".join(lines)
 
 
-# ---------- Основная функция поиска ----------
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     category = user_data.get("category", "").strip()
     budget = user_data.get("budget", 0)
-    preferences = user_data.get("preferences", "").strip()
+    preferences = clean_preferences(user_data.get("preferences", ""))
 
     store_names = {
         "dns": "DNS (dns-shop.ru)",
@@ -120,17 +137,30 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     }
     chosen_store = store_names.get(store_code, "любой магазин")
 
-    # 1) Сначала ищем в вебе актуальные данные
-    query = f"{category} до {budget} рублей {preferences} купить DNS Ozon Яндекс Маркет"
-    search_context = await web_search(query, max_results=6)
+    site_filter = store_site_filter(store_code)
 
-    # 2) Промпт для DeepSeek с результатами поиска
+    # 1) Поиск с учётом магазина
+    query_main = " ".join(
+        p for p in [category, preferences, f"до {budget} рублей", site_filter] if p
+    ).strip()
+    search_context = await web_search(query_main, max_results=6)
+
+    # 2) Fallback: если по site: пусто — ищем без фильтра
+    if not search_context and site_filter:
+        query_fallback = " ".join(
+            p for p in [category, preferences, f"до {budget} рублей", "DNS Ozon Яндекс Маркет"] if p
+        ).strip()
+        search_context = await web_search(query_fallback, max_results=6)
+
+    if not search_context:
+        search_context = "Поиск не дал результатов."
+
     prompt = f"""
 Ты — эксперт по подбору потребительской техники. Подбери 3–5 лучших вариантов.
 
 Категория: {category}
 Максимальный бюджет: {budget} рублей
-Пожелания пользователя: {preferences}
+Пожелания пользователя: {preferences if preferences else "нет особых пожеланий"}
 Приоритетный магазин: {chosen_store}
 
 Результаты актуального поиска в интернете (используй их для цен и ссылок):
@@ -148,14 +178,16 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 • Если в другом магазине та же модель дешевле — вынеси в блок
   «⚠️ Выгоднее в другом месте».
 • В конце — итог: какой вариант лучший и почему.
-• Русский язык, структурировано, до ~3500 символов.
+• Формат ответа: строго HTML-теги для Telegram (<b>, <i>, <a href="...">).
+  Не используй Markdown (**жирный**, [текст](url)).
+• До ~3500 символов, русский язык.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Ты помощник по подбору техники. Отвечай по-русски."},
+                {"role": "system", "content": "Ты помощник по подбору техники. Отвечай по-русски, используй HTML-теги."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.4,
@@ -178,12 +210,11 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             text = "⚠️ Недостаточно средств на балансе DeepSeek."
         else:
             logging.exception("Ошибка DeepSeek")
-            text = f"⚠️ Произошла ошибка при поиске: {e}"
+            text = f"⚠️ Произошла ошибка при поиске: {html.escape(str(e))}"
 
     return split_text(text, TELEGRAM_LIMIT)
 
 
-# ---------- Проверка доступности ----------
 async def check_deepseek_status() -> str:
     try:
         resp = await ai_client.chat.completions.create(
@@ -203,10 +234,9 @@ async def check_deepseek_status() -> str:
         if "429" in msg or "rate limit" in msg.lower():
             return "⚠️ Лимит DeepSeek исчерпан (429). Попробуй позже."
         logging.exception("Ошибка проверки DeepSeek")
-        return f"⚠️ Ошибка проверки DeepSeek: {e}"
+        return f"⚠️ Ошибка проверки DeepSeek: {html.escape(str(e))}"
 
 
-# ---------- Хендлеры ----------
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -222,7 +252,7 @@ async def cmd_start(message: Message):
 @dp.message(Command("help"))
 async def cmd_help(message: Message):
     text = (
-        "📋 **Что я умею:**\n"
+        "📋 <b>Что я умею:</b>\n"
         "• Подбирать технику по бюджету и задачам\n"
         "• Учитывать бренд и пожелания\n"
         "• Искать актуальные цены и ссылки\n\n"
@@ -231,14 +261,14 @@ async def cmd_help(message: Message):
         "/cancel — отменить текущий поиск\n"
         "/check — проверить доступность ИИ"
     )
-    await message.answer(text, parse_mode="Markdown")
+    await message.answer(text, parse_mode="HTML")
 
 
 @dp.message(Command("check"))
 async def cmd_check(message: Message):
     await message.answer("🔎 Проверяю доступность DeepSeek...")
     status = await check_deepseek_status()
-    await message.answer(status)
+    await message.answer(status, parse_mode="HTML")
 
 
 @dp.message(Command("cancel"))
@@ -263,39 +293,39 @@ async def cmd_cancel(message: Message, state: FSMContext):
 @dp.callback_query(F.data == "start_search")
 async def start_search(event: Message | CallbackQuery, state: FSMContext):
     await state.set_state(SearchStates.choosing_category)
-    text = "Какую технику ищем? (Например: *ноутбук, смартфон, наушники, видеокарта*)"
+    text = "Какую технику ищем? (Например: <i>ноутбук, смартфон, наушники, видеокарта</i>)"
     if isinstance(event, CallbackQuery):
-        await event.message.answer(text, parse_mode="Markdown")
+        await event.message.answer(text, parse_mode="HTML")
         await event.answer()
     else:
-        await event.answer(text, parse_mode="Markdown")
+        await event.answer(text, parse_mode="HTML")
 
 
-@dp.message(SearchStates.choosing_category)
+@dp.message(SearchStates.choosing_category, F.text)
 async def process_category(message: Message, state: FSMContext):
-    await state.update_data(category=message.text)
+    await state.update_data(category=message.text.strip())
     await state.set_state(SearchStates.choosing_budget)
-    await message.answer("Какой максимальный бюджет в рублях? (Например: *50000*)",
-                         parse_mode="Markdown")
+    await message.answer("Какой максимальный бюджет в рублях? (Например: <i>50000</i>)",
+                         parse_mode="HTML")
 
 
-@dp.message(SearchStates.choosing_budget)
+@dp.message(SearchStates.choosing_budget, F.text)
 async def process_budget(message: Message, state: FSMContext):
-    if not message.text.isdigit():
-        await message.answer("Пожалуйста, введи бюджет просто числом (например: 45000).")
+    if not message.text.isdigit() or int(message.text) < 500:
+        await message.answer("Введи бюджет числом, не меньше 500 ₽ (например: 45000).")
         return
     await state.update_data(budget=int(message.text))
     await state.set_state(SearchStates.choosing_preferences)
     await message.answer(
         "Есть ли пожелания по бренду или задачам?\n"
-        "*(Например: «Только Samsung, для игр» или напиши «Нет»)*",
-        parse_mode="Markdown"
+        "(Например: <i>«Только Samsung, для игр»</i> или напиши <i>«Нет»</i>)",
+        parse_mode="HTML"
     )
 
 
-@dp.message(SearchStates.choosing_preferences)
+@dp.message(SearchStates.choosing_preferences, F.text)
 async def process_preferences(message: Message, state: FSMContext):
-    await state.update_data(preferences=message.text)
+    await state.update_data(preferences=message.text.strip())
     await state.set_state(SearchStates.choosing_store)
     await message.answer("Какой магазин в приоритете?", reply_markup=get_stores_keyboard())
 
@@ -309,13 +339,17 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
     user_data = await state.get_data()
     await state.clear()
 
+    safe_category = html.escape(str(user_data.get("category", "")))
+    safe_prefs = html.escape(str(user_data.get("preferences", "")))
+    safe_store = html.escape(chosen_store)
+
     await callback.message.edit_text(
         f"⏳ Ищу лучшие варианты...\n\n"
-        f"**Категория:** {user_data['category']}\n"
-        f"**Бюджет:** до {user_data['budget']} ₽\n"
-        f"**Пожелания:** {user_data['preferences']}\n"
-        f"**Приоритет:** {chosen_store}",
-        parse_mode="Markdown"
+        f"<b>Категория:</b> {safe_category}\n"
+        f"<b>Бюджет:</b> до {user_data.get('budget', 0)} ₽\n"
+        f"<b>Пожелания:</b> {safe_prefs}\n"
+        f"<b>Приоритет:</b> {safe_store}",
+        parse_mode="HTML"
     )
 
     user_id = callback.from_user.id
@@ -327,7 +361,7 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
         try:
             parts = await search_best_tech(user_data, store_code)
             for part in parts:
-                await callback.message.answer(part)
+                await callback.message.answer(part, parse_mode="HTML")
         except asyncio.CancelledError:
             logging.info("Поиск отменён пользователем %s", user_id)
             raise
