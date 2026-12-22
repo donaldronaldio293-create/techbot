@@ -45,6 +45,22 @@ search_tasks: dict[int, asyncio.Task] = {}
 NO_PREFS_WORDS = {"нет", "не важно", "неважно", "-", "без разницы", "любые", "любой"}
 GAMING_WORDS = {"игр", "игров", "фпс", "fps", "гейм", "геймплей", "киберспорт", "шутер", "cs", "dota"}
 
+# --- Реклама других ботов ---
+PROMO_TEXT = (
+    "\n\n— — —\n"
+    "🤖 <b>Наши другие боты:</b>\n"
+    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a> — скачивание с Pinterest\n"
+    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a> — скачивание видео из TikTok\n"
+    "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a> — музыка из VK"
+)
+
+PROMO_START = (
+    "\n\n🤖 <b>Наши другие боты:</b>\n"
+    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a>\n"
+    "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a>\n"
+    "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a>"
+)
+
 
 class SearchStates(StatesGroup):
     choosing_category = State()
@@ -185,11 +201,11 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
             price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
             if not price_str:
-                continue  # без цены не берём
+                continue
 
             price_val = parse_price(price_str)
             if price_val is None or price_val > budget:
-                continue  # дороже бюджета — отбрасываем
+                continue
 
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
@@ -249,7 +265,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
                 title = r.get("title", "")
                 body = (r.get("body", "") or "")[:200]
 
-                # Пытаемся достать цену из сниппета
                 pm = re.search(r'(\d[\d\s]{3,})\s*(?:₽|руб)', body)
                 price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
                 if not price_str:
@@ -305,6 +320,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
             f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
             f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
+            f"{PROMO_TEXT}"
         )
         return split_text(links, TELEGRAM_LIMIT)
 
@@ -368,7 +384,8 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             logging.exception("Ошибка DeepSeek")
             text = f"⚠️ Ошибка поиска: {html.escape(str(e))}"
 
-    return split_text(text, TELEGRAM_LIMIT)
+    text_with_promo = text + PROMO_TEXT
+    return split_text(text_with_promo, TELEGRAM_LIMIT)
 
 
 async def check_deepseek_status() -> str:
@@ -400,8 +417,10 @@ async def cmd_start(message: Message):
     ])
     await message.answer(
         "Привет! Я бот, который найдёт лучшую технику по бюджету и пожеланиям.\n\n"
-        "Нажми кнопку ниже, чтобы начать подбор, или используй /help.",
-        reply_markup=kb
+        "Нажми кнопку ниже, чтобы начать подбор, или используй /help."
+        f"{PROMO_START}",
+        reply_markup=kb,
+        parse_mode="HTML"
     )
 
 
@@ -417,6 +436,7 @@ async def cmd_help(message: Message):
         "/search — начать подбор техники\n"
         "/cancel — отменить текущий поиск\n"
         "/check — проверить доступность ИИ"
+        f"{PROMO_TEXT}"
     )
     await message.answer(text, parse_mode="HTML")
 
