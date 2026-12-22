@@ -163,7 +163,12 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
 
             # Отсекаем явно отсутствующие товары
             if ("нет в наличии" in low_chunk or "под заказ" in low_chunk
-                    or "out-of-stock" in low_chunk or "сообщить о поступлении" in low_chunk):
+                    or "out-of-stock" in low_chunk or "сообщить о поступлении" in low_chunk
+                    or "товар недоступен" in low_chunk):
+                continue
+
+            # Требуем признак кнопки «Купить»/«В корзину», иначе не считаем товар доступным
+            if "купить" not in low_chunk and "в корзину" not in low_chunk:
                 continue
 
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
@@ -258,51 +263,16 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 
     if not has_items:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
-
-        fallback_prompt = f"""
-Ты — эксперт по технике. Назови 3–4 конкретные модели категории «{category}» в бюджете до {budget} ₽.
-Пожелания: {preferences if preferences else "нет"}.
-Магазин: {chosen_store}.
-
-ПРАВИЛА:
-1. Только реальные конкретные модели. НИКАКИХ «Категория видеокарт».
-2. Цена — ОДНА цифра: «79 990 ₽ (ориентир)». Диапазоны «75 000–85 000» ЗАПРЕЩЕНЫ.
-3. Наличие: ты НЕ знаешь текущего наличия на складах. НЕ пиши «в наличии».
-   В конце каждого товара обязательно пиши: «наличие — уточняй по ссылке».
-4. Ссылка — на поиск по КОНКРЕТНОЙ модели, а не по общему запросу.
-   Пример для DNS: https://www.dns-shop.ru/search/?q=ARDOR%20GAMING%20NEO%20G15
-   для Ozon: https://www.ozon.ru/search/?text=ARDOR%20GAMING%20NEO%20G15
-   для Маркета: https://market.yandex.ru/search?text=ARDOR%20GAMING%20NEO%20G15
-5. Формат (строго HTML):
-<b>1. Модель</b>
-<blockquote>Цена: <b>79 990 ₽</b> (ориентир) · {chosen_store}</blockquote>
-<i>Одно предложение, почему подходит.</i>
-<a href="ССЫЛКА_НА_МОДЕЛЬ">👉 Открыть</a>
-<i>наличие — уточняй по ссылке</i>
-{fps_instruction}
-6. Без длинных вступлений. Только HTML.
-"""
-        try:
-            response = await ai_client.chat.completions.create(
-                model="deepseek-chat",
-                messages=[
-                    {"role": "system", "content": "Ты кратко называешь реальные модели, одну цену и FPS. Наличие не выдумываешь. HTML."},
-                    {"role": "user", "content": fallback_prompt}
-                ],
-                temperature=0.3,
-                max_tokens=1500,
-            )
-            fallback_text = (response.choices[0].message.content or "").strip()
-        except Exception as e:
-            fallback_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
-
-        header = (
-            f"<b>Карточек с подтверждённым наличием не нашлось — вот модели под бюджет.</b>\n"
-            f"<i>Наличие нужно проверить по ссылкам (поиск не подтверждает склад).</i>\n"
+        q_enc = quote(q)
+        links = (
+            f"<b>В наличии сейчас ничего не нашлось по твоему запросу.</b>\n"
             f"<i>Запрос: {html.escape(q)}</i>\n\n"
+            f"Проверь напрямую:\n"
+            f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
+            f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
+            f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
         )
-        full = header + fallback_text + "\n\n<i>Цены ориентировочные — проверяй на сайтах магазинов.</i>"
-        return split_text(full, TELEGRAM_LIMIT)
+        return split_text(links, TELEGRAM_LIMIT)
 
     prompt = f"""
 Ты — эксперт по технике. Выбери 3–4 ЛУЧШИХ товара строго из результатов поиска ниже.
@@ -321,10 +291,9 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 ПРАВИЛА:
 1. Цена — ОДНА цифра. Из результатов, если там есть; если нет — одна цифра-ориентир
    с пометкой «(ориентир)». Диапазоны «от…до» ЗАПРЕЩЕНЫ.
-2. Наличие: предлагай товар ТОЛЬКО если в результатах есть «Наличие: в наличии».
-   Если написано «уточняй по ссылке» или наличие не подтверждено — пометь
-   «наличие — уточняй по ссылке». Если явно «нет в наличии» / «под заказ» —
-   НЕ предлагай этот товар вообще.
+2. Наличие: у каждого товара обязательно строка «Наличие: в наличии» или
+   «Наличие: уточняй по ссылке» в зависимости от того, что в результатах.
+   Если в результатах «уточняй по ссылке» — так и пиши.
 3. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
    по конкретной модели.
 4. НЕ выдавай заголовок категории за товар.
@@ -333,7 +302,6 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 <blockquote>Цена: <b>38 990 ₽</b> · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
-<i>наличие — уточняй по ссылке</i>
 {fps_instruction}
 6. Без вступлений. В конце — одна строка итога.
 7. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
@@ -343,7 +311,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой. Наличие не выдумывай."},
+                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
