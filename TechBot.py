@@ -17,7 +17,6 @@ from ddgs import DDGS
 
 logging.basicConfig(level=logging.INFO)
 
-# ---- .env ----
 env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -168,19 +167,6 @@ def parse_price(price_str: str | None) -> int | None:
 
 def min_allowed_price(budget: int) -> int:
     return int(budget * 0.5) if budget >= 3000 else 0
-
-
-def extract_price_from_chunk(chunk: str) -> str | None:
-    m = re.search(r'(\d[\d\s\u00a0]{2,})\s*₽', chunk)
-    if m:
-        return m.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
-    m = re.search(r'"price"\s*:\s*"?(\d{3,})"?', chunk, re.IGNORECASE)
-    if m:
-        return m.group(1) + " ₽"
-    m = re.search(r'data-price\s*=\s*["\']?(\d{3,})', chunk, re.IGNORECASE)
-    if m:
-        return m.group(1) + " ₽"
-    return None
 
 
 async def fetch_product_price_and_stock(url: str) -> tuple[str | None, bool]:
@@ -727,4 +713,19 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@
+@dp.message(F.text)
+async def fallback_message(message: Message, state: FSMContext):
+    current = await state.get_state()
+    if current is None:
+        await message.answer(
+            "Похоже, опрос был сброшен (бот перезапускался).\n"
+            "Нажми /search, чтобы начать заново."
+        )
+
+
+async def main():
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
