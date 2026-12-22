@@ -49,15 +49,15 @@ GAMING_WORDS = {"игр", "игров", "фпс", "fps", "гейм", "геймп
 PROMO_TEXT = (
     "\n\n— — —\n"
     "🤖 <b>Наши другие боты:</b>\n"
-    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a> — скачивание с Pinterest\n"
     "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a> — скачивание видео из TikTok\n"
+    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a> — скачивание с Pinterest\n"
     "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a> — музыка из VK"
 )
 
 PROMO_START = (
     "\n\n🤖 <b>Наши другие боты:</b>\n"
-    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a>\n"
     "• <a href=\"https://t.me/SaveAsTT_bot\">@SaveAsTT_bot</a>\n"
+    "• <a href=\"https://t.me/FromPinterestSave_bot\">@FromPinterestSave_bot</a>\n"
     "• <a href=\"https://t.me/SaveAsVkMusic_bot\">@SaveAsVkMusic_bot</a>"
 )
 
