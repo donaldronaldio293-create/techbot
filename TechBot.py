@@ -2,9 +2,11 @@ import asyncio
 import html
 import logging
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -130,16 +132,63 @@ def normalize_preferences(category: str, preferences: str) -> str:
     return " ".join(parts)
 
 
-def store_site_filter(store_code: str) -> str:
-    return {
-        "dns": "site:dns-shop.ru",
-        "ozon": "site:ozon.ru",
-        "ym": "site:market.yandex.ru",
-        "any": "",
-    }.get(store_code, "")
+async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
+    """
+    Достаёт карточки товаров из публичной поисковой выдачи DNS.
+    Возвращает список {title, url, price}.
+    """
+    url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            r = await client.get(url, headers=headers)
+        if r.status_code != 200:
+            logging.warning("DNS search status %s", r.status_code)
+            return []
+
+        text = r.text
+        items = []
+        for m in re.finditer(r'href="(/product/[^"]+)"', text):
+            href = "https://www.dns-shop.ru" + m.group(1)
+            if any(i["url"] == href for i in items):
+                continue
+            chunk = text[m.end():m.end() + 600]
+            pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
+            price = pm.group(1).replace(" ", "") + " ₽" if pm else "цена не указана"
+            tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
+            title = tm.group(1).strip() if tm else "Товар DNS"
+            items.append({"title": title, "url": href, "price": price})
+            if len(items) >= max_items:
+                break
+        return items
+    except Exception as e:
+        logging.warning("DNS парсинг ошибка: %s", e)
+        return []
 
 
 async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
+    """
+    Сначала пробуем DNS-парсинг (если выбран DNS или любой).
+    Потом DDG для остальных магазинов.
+    Возвращает (контекст_для_промпта, есть_ли_товары).
+    """
+    # 1) DNS парсинг
+    if store_code in ("dns", "any"):
+        q = f"{category} {preferences}".strip()
+        dns_items = await dns_search_products(q)
+        if dns_items:
+            lines = []
+            for it in dns_items:
+                lines.append(
+                    f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}"
+                )
+            return "\n".join(lines), True
+
+    # 2) DDG для Ozon / Яндекс Маркета / any
     site = {
         "dns": "dns-shop.ru",
         "ozon": "ozon.ru",
@@ -148,22 +197,16 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     }.get(store_code, "")
 
     base = f"{category} {preferences}".strip()
-
     queries = []
     if site:
-        queries.append(f"{base} site:{site} product")
-        queries.append(f"{base} купить site:{site}")
-        if preferences:
-            first_word = preferences.split()[0]
-            queries.append(f"{category} {first_word} site:{site}")
+        queries.append(f"{base} site:{site} купить")
+        queries.append(f"{base} site:{site} цена")
     else:
-        queries.append(f"{base} купить dns-shop.ru")
-        queries.append(f"{base} цена ozon.ru")
+        queries.append(f"{base} купить ozon.ru")
         queries.append(f"{base} market.yandex.ru")
 
     seen = set()
-    cards = []
-    others = []
+    cards, others = [], []
 
     def _search(q):
         with DDGS() as ddgs:
@@ -175,7 +218,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
         except Exception as e:
             logging.warning("DDG ошибка (%s): %s", q, e)
             continue
-
         for r in results:
             href = r.get("href", "")
             if not href or href in seen:
@@ -185,7 +227,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
             title = r.get("title", "")
             body = (r.get("body", "") or "")[:250]
             item = f"- {title}\n  URL: {href}\n  {body}"
-
             if "/product" in low or "product--" in low or "/goods/" in low:
                 cards.append(item)
             else:
@@ -194,7 +235,7 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     all_items = cards + others
     if not all_items:
         return "", False
-    return "\n".join(all_items[:10]), bool(cards)
+    return "\n".join(all_items[:10]), bool(cards or others)
 
 
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
@@ -211,14 +252,15 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     chosen_store = store_names.get(store_code, "любой магазин")
 
     search_prefs = normalize_preferences(category, preferences)
-    search_context, has_cards = await web_search_products(category, search_prefs, budget, store_code)
+    search_context, has_items = await web_search_products(category, search_prefs, budget, store_code)
 
-    if not has_cards:
+    if not has_items:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
         q_enc = quote(q)
         links = (
-            f"<b>Точных карточек товаров в поиске не нашлось.</b>\n\n"
-            f"Попробуй посмотреть напрямую по фильтрам:\n"
+            f"<b>Точных карточек товаров в поиске не нашлось.</b>\n"
+            f"<i>Запрос: {html.escape(q)}</i>\n\n"
+            f"Попробуй посмотреть напрямую:\n"
             f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
             f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
             f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
@@ -238,20 +280,17 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 
 ФОРМ-ФАКТОР (КРИТИЧНО):
 Если пользователь просит «в кейсе» / «TWS» / «вкладыши» — предлагай ТОЛЬКО
-TWS-наушники с зарядным кейсом. Накладные (Sony WH-1000XM, JBL Tune 770NC
-и т.п.) и полноразмерные наушники ЗАПРЕЩЕНЫ — это не то, что просил пользователь.
+TWS-наушники с зарядным кейсом. Накладные и полноразмерные наушники ЗАПРЕЩЕНЫ.
 
 ПРАВИЛА:
-1. Цена — ТОЛЬКО из сниппета. Если цены нет — НЕ пиши «уточняется» на каждый
-   товар, вместо этого в конце добавь одну строку: «Точные цены не указаны
-   в поиске — проверяй по ссылкам».
-2. Ссылка — ТОЛЬКО из результатов поиска (предпочтительно /product/...).
+1. Цена — ТОЛЬКО из результатов выше. Если цены нет — пиши «Цена: уточняется».
+2. Ссылка — ТОЛЬКО из результатов выше.
 3. Формат каждого товара (строго HTML):
 <b>1. Название</b>
 <blockquote>Цена: <b>XX XXX ₽</b> · {chosen_store}</blockquote>
 <i>Одно короткое предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
-4. Без вступлений и длинных обоснований. В конце — одна строка итога.
+4. Без вступлений. В конце — одна строка итога.
 5. Только HTML-теги (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown.
 """
 
