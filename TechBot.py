@@ -1,28 +1,44 @@
 import asyncio
 import logging
+import os
+from pathlib import Path
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from google import genai
-from google.genai import types
+from openai import AsyncOpenAI
 
 logging.basicConfig(level=logging.INFO)
 
-import os
+# ---- Загрузка .env (если файл есть; на хостинге обычно переменные уже заданы) ----
+env_path = Path(__file__).parent / ".env"
+if env_path.exists():
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
 
 TOKEN = os.getenv("BOT_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
-if not TOKEN or not GEMINI_API_KEY:
-    raise RuntimeError("Задай BOT_TOKEN и GEMINI_API_KEY")
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+if not TOKEN or not DEEPSEEK_API_KEY:
+    raise RuntimeError("Задай BOT_TOKEN и DEEPSEEK_API_KEY в переменных окружения")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
+ai_client = AsyncOpenAI(
+    api_key=DEEPSEEK_API_KEY,
+    base_url="https://api.deepseek.com",
+)
+
 TELEGRAM_LIMIT = 4096
+
+# user_id -> asyncio.Task активного поиска (для отмены через /cancel)
+search_tasks: dict[int, asyncio.Task] = {}
 
 
 class SearchStates(StatesGroup):
@@ -45,16 +61,12 @@ def get_stores_keyboard():
     ])
 
 
-# ---------- Утилита: разбивка длинного текста под лимит Telegram ----------
 def split_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
-    """Разбивает текст на части не длиннее limit символов по границам строк."""
     if len(text) <= limit:
         return [text]
 
-    parts = []
-    current = ""
+    parts, current = [], ""
     for line in text.split("\n"):
-        # Если одна строка сама длиннее лимита — режем её жёстко
         while len(line) > limit:
             if current:
                 parts.append(current)
@@ -74,12 +86,8 @@ def split_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return parts
 
 
-# ---------- Основная функция поиска через Gemini + Google Search Grounding ----------
+# ---------- Основная функция поиска через DeepSeek ----------
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
-    """
-    Формирует запрос к Gemini с включённым Google Search Grounding,
-    возвращает список частей ответа (каждая <= 4096 символов).
-    """
     category = user_data.get("category", "").strip()
     budget = user_data.get("budget", 0)
     preferences = user_data.get("preferences", "").strip()
@@ -93,100 +101,90 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     chosen_store = store_names.get(store_code, "любой магазин")
 
     prompt = f"""
-    Ты — эксперт по подбору потребительской техники. Подбери 3–5 лучших вариантов.
+Ты — эксперт по подбору потребительской техники. Подбери 3–5 лучших вариантов.
 
-    Категория: {category}
-    Максимальный бюджет: {budget} рублей
-    Пожелания пользователя: {preferences}
-    Приоритетный магазин: {chosen_store}
+Категория: {category}
+Максимальный бюджет: {budget} рублей
+Пожелания пользователя: {preferences}
+Приоритетный магазин: {chosen_store}
 
-    Порядок работы:
-    1) Сначала найди подходящие модели в приоритетном магазине ({chosen_store}).
-    2) Затем проверь те же модели в остальных магазинах (DNS, Ozon, Яндекс Маркет).
-    3) Основной список в ответе — из приоритетного магазина.
-    4) Если в другом магазине та же модель дешевле или в приоритетном нет
-       подходящего варианта — вынеси это в отдельный блок
-       «⚠️ Выгоднее в другом месте» с ценой и ссылкой.
+Порядок работы:
+1) Сначала предложи подходящие модели в приоритетном магазине ({chosen_store}).
+2) Затем упомяни те же модели в остальных магазинах (DNS, Ozon, Яндекс Маркет).
+3) Основной список в ответе — из приоритетного магазина.
+4) Если в другом магазине та же модель дешевле или в приоритетном нет
+   подходящего варианта — вынеси это в отдельный блок
+   «⚠️ Выгоднее в другом месте» с ценой и ссылкой.
 
-    Жёсткие правила:
-    • Учитывай все пожелания из «Пожелания» (бренд, задачи, требования).
-      Если пожелание противоречит бюджету — предупреди и предложи альтернативу.
-    • Лимит цены: не дороже {budget} ₽. Превышение до 2000 ₽ допустимо только
-      для явно лучшего варианта — пометь «+X ₽ к бюджету».
-      Всё дороже {budget + 2000} ₽ не предлагать.
-    • Не выдумывай ссылки и цены — бери из результатов поиска. Нет данных
-      по магазину — так и напиши.
-    • Для каждого варианта: название, обоснование, цена, магазин, прямая ссылка.
-    • В конце — итог: какой вариант лучший и почему.
-    • Русский язык, структурировано, без воды, до ~3500 символов.
-    """
+Жёсткие правила:
+• Учитывай все пожелания из «Пожелания» (бренд, задачи, требования).
+  Если пожелание противоречит бюджету — предупреди и предложи альтернативу.
+• Лимит цены: не дороже {budget} ₽. Превышение до 2000 ₽ допустимо только
+  для явно лучшего варианта — пометь «+X ₽ к бюджету».
+  Всё дороже {budget + 2000} ₽ не предлагать.
+• Указывай актуальные модели, ориентировочные цены и магазины.
+  Если точную цену или ссылку не знаешь — честно напиши, что цену нужно уточнить.
+• Для каждого варианта: название, обоснование, цена, магазин.
+• В конце — итог: какой вариант лучший и почему.
+• Русский язык, структурировано, без воды, до ~3500 символов.
+"""
 
     try:
-        response = await asyncio.to_thread(
-            ai_client.models.generate_content,
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=0.4,
-            ),
+        response = await ai_client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[
+                {"role": "system", "content": "Ты помощник по подбору техники. Отвечай по-русски."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.4,
+            max_tokens=1500,
         )
-        text = (response.text or "").strip()
+        text = (response.choices[0].message.content or "").strip()
         if not text:
             text = "Не удалось получить ответ от модели. Попробуй переформулировать запрос."
+
     except Exception as e:
         msg = str(e)
-        if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-            logging.warning("Квота Gemini исчерпана: %s", msg)
+        if "429" in msg or "rate limit" in msg.lower() or "quota" in msg.lower():
+            logging.warning("Лимит DeepSeek исчерпан: %s", msg)
             text = (
                 "⚠️ Лимит запросов к ИИ временно исчерпан.\n"
-                "Попробуй через пару минут или позже сегодня."
+                "Попробуй через пару минут или позже."
             )
-        elif "404" in msg or "NOT_FOUND" in msg:
-            logging.error("Модель недоступна: %s", msg)
-            text = (
-                "⚠️ Модель ИИ сейчас недоступна для этого ключа.\n"
-                "Попробуй позже или сообщи администратору."
-            )
+        elif "401" in msg or "invalid" in msg.lower() or "unauthorized" in msg.lower():
+            logging.error("Проблема с ключом DeepSeek: %s", msg)
+            text = "⚠️ Проблема с API-ключом. Проверь DEEPSEEK_API_KEY."
+        elif "402" in msg or "insufficient" in msg.lower():
+            logging.error("Недостаточно средств DeepSeek: %s", msg)
+            text = "⚠️ Недостаточно средств на балансе DeepSeek."
         else:
-            logging.exception("Ошибка при обращении к Gemini")
+            logging.exception("Ошибка при обращении к DeepSeek")
             text = f"⚠️ Произошла ошибка при поиске: {e}"
 
     return split_text(text, TELEGRAM_LIMIT)
 
-async def check_gemini_status() -> str:
-    """Минимальный запрос к Gemini: проверяет ключ, модель и остаток квоты."""
+
+# ---------- Проверка доступности DeepSeek ----------
+async def check_deepseek_status() -> str:
     try:
-        resp = await asyncio.to_thread(
-            ai_client.models.generate_content,
-            model="gemini-3.5-flash-lite",
-            contents="ping",
-            config=types.GenerateContentConfig(
-                max_output_tokens=5,
-                temperature=0.0,
-            ),
+        resp = await ai_client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=5,
+            temperature=0.0,
         )
-        _ = resp.text
-        return "✅ Gemini доступен, квота не исчерпана."
+        _ = resp.choices[0].message.content
+        return "✅ DeepSeek доступен, лимиты в порядке."
     except Exception as e:
         msg = str(e)
-        if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-            logging.warning("check: квота исчерпана: %s", msg)
-            return (
-                "⚠️ Gemini отвечает, но квота исчерпана (429 RESOURCE_EXHAUSTED).\n"
-                "Поиск сейчас не сработает — подожди сброса лимита."
-            )
-        if "404" in msg or "NOT_FOUND" in msg:
-            logging.error("check: модель недоступна: %s", msg)
-            return (
-                "⚠️ Модель недоступна для этого ключа (404 NOT_FOUND).\n"
-                "Проверь имя модели или список доступных через models.list()."
-            )
-        if "403" in msg or "PERMISSION_DENIED" in msg or "API_KEY" in msg:
-            logging.error("check: проблема с ключом: %s", msg)
-            return "⚠️ Проблема с API-ключом (403). Проверь GEMINI_API_KEY."
-        logging.exception("check: неизвестная ошибка Gemini")
-        return f"⚠️ Ошибка проверки Gemini: {e}"
+        if "401" in msg or "invalid" in msg.lower() or "unauthorized" in msg.lower():
+            return "⚠️ Неверный API-ключ DeepSeek (401)."
+        if "402" in msg or "insufficient" in msg.lower():
+            return "⚠️ Недостаточно средств на балансе DeepSeek (402)."
+        if "429" in msg or "rate limit" in msg.lower() or "quota" in msg.lower():
+            return "⚠️ Лимит DeepSeek исчерпан (429). Попробуй позже."
+        logging.exception("Ошибка проверки DeepSeek")
+        return f"⚠️ Ошибка проверки DeepSeek: {e}"
 
 
 # ---------- Хендлеры ----------
@@ -196,7 +194,7 @@ async def cmd_start(message: Message):
         [InlineKeyboardButton(text="🔍 Подобрать технику", callback_data="start_search")]
     ])
     await message.answer(
-        "Привет! Я бот, который найдёт лучшую технику на основе обзоров и цен в магазинах.\n\n"
+        "Привет! Я бот, который найдёт лучшую технику по бюджету и пожеланиям.\n\n"
         "Нажми кнопку ниже, чтобы начать подбор, или используй /help.",
         reply_markup=kb
     )
@@ -207,37 +205,34 @@ async def cmd_help(message: Message):
     text = (
         "📋 **Что я умею:**\n"
         "• Подбирать технику по бюджету и задачам\n"
-        "• Искать лучшие варианты по отзывам и советам в сети\n"
-        "• Сравнивать цены в DNS, Ozon и других магазинах\n\n"
+        "• Учитывать бренд и пожелания\n"
+        "• Сравнивать варианты по магазинам\n\n"
         "Команды:\n"
         "/search — начать подбор техники\n"
         "/cancel — отменить текущий поиск\n"
-        "/check — проверить доступность Gemini"
+        "/check — проверить доступность ИИ"
     )
     await message.answer(text, parse_mode="Markdown")
 
-# Глобальный словарь задач поиска: user_id -> asyncio.Task
-search_tasks: dict[int, asyncio.Task] = {}
 
 @dp.message(Command("check"))
 async def cmd_check(message: Message):
-    await message.answer("🔎 Проверяю доступность Gemini...")
-    status = await check_gemini_status()
+    await message.answer("🔎 Проверяю доступность DeepSeek...")
+    status = await check_deepseek_status()
     await message.answer(status)
+
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     user_id = message.from_user.id
 
-    # 1) Отменяем активный запрос к Gemini, если он есть
     task = search_tasks.pop(user_id, None)
     if task and not task.done():
         task.cancel()
-        await message.answer("❌ Поиск отменён (запрос к модели прерван).")
         await state.clear()
+        await message.answer("❌ Поиск отменён (запрос к модели прерван).")
         return
 
-    # 2) Иначе — обычная отмена опроса
     current_state = await state.get_state()
     if current_state is None:
         await message.answer("Сейчас нет активного поиска.")
@@ -287,12 +282,11 @@ async def process_preferences(message: Message, state: FSMContext):
     await state.update_data(preferences=message.text)
     await state.set_state(SearchStates.choosing_store)
     await message.answer(
-        "Какой магазин в приоритете? (Я всё равно проверю все площадки, если найду вариант выгоднее — предупрежу):",
+        "Какой магазин в приоритете?",
         reply_markup=get_stores_keyboard()
     )
 
 
-# ---------- ФИНАЛЬНЫЙ ХЕНДЛЕР ----------
 @dp.callback_query(SearchStates.choosing_store, F.data.startswith("store_"))
 async def process_store(callback: CallbackQuery, state: FSMContext):
     store_code = callback.data.split("_")[1]
@@ -318,7 +312,6 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
 
     user_id = callback.from_user.id
 
-    # Если у пользователя уже был активный поиск — отменяем старый
     old_task = search_tasks.pop(user_id, None)
     if old_task and not old_task.done():
         old_task.cancel()
@@ -343,5 +336,5 @@ async def main():
     await dp.start_polling(bot)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     asyncio.run(main())
