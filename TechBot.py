@@ -129,6 +129,12 @@ def normalize_preferences(category: str, preferences: str) -> str:
         if "игров" in p or "фпс" in p or "fps" in p:
             parts.append("игровой")
 
+    if "телевизор" in cat or "тв" in cat:
+        if "samsung" in p or "самсунг" in p:
+            parts.append("Samsung")
+        if "lg" in p:
+            parts.append("LG")
+
     if not parts:
         stop = {"хороший", "хорошая", "хорошее", "для", "и", "с", "на", "в", "до", "рублей", "руб"}
         words = [w.strip(",.!?") for w in (preferences or "").split() if w.lower() not in stop]
@@ -178,11 +184,12 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
 
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
             price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
-            price_val = parse_price(price_str)
+            if not price_str:
+                continue  # без цены не берём
 
-            # Отсекаем всё дороже бюджета (без допуска, как просили)
-            if price_val is not None and price_val > budget:
-                continue
+            price_val = parse_price(price_str)
+            if price_val is None or price_val > budget:
+                continue  # дороже бюджета — отбрасываем
 
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
@@ -203,8 +210,12 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
         if dns_items:
             lines = []
             for it in dns_items:
-                price = it["price"] if it["price"] else "цена уточняется"
-                lines.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price}\n  Наличие: в наличии")
+                lines.append(
+                    f"- {it['title']}\n"
+                    f"  URL: {it['url']}\n"
+                    f"  Цена: {it['price']}\n"
+                    f"  Наличие: в наличии"
+                )
             return "\n".join(lines), True
 
     if store_code in ("any", "ozon", "ym"):
@@ -237,7 +248,19 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
                     continue
                 title = r.get("title", "")
                 body = (r.get("body", "") or "")[:200]
-                items.append(f"- {title}\n  URL: {href}\n  {body}\n  Наличие: уточняй по ссылке")
+
+                # Пытаемся достать цену из сниппета
+                pm = re.search(r'(\d[\d\s]{3,})\s*(?:₽|руб)', body)
+                price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
+                if not price_str:
+                    continue
+                price_val = parse_price(price_str)
+                if price_val is None or price_val > budget:
+                    continue
+
+                items.append(
+                    f"- {title}\n  URL: {href}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке"
+                )
 
         if items:
             return "\n".join(items[:10]), True
@@ -300,19 +323,21 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Если просят «в кейсе» / «TWS» / «вкладыши» — только TWS-наушники с кейсом.
 
 ПРАВИЛА:
-1. ЦЕНА: СТРОГО не выше {budget} ₽. Если цена товара в результатах выше {budget} ₽ —
-   НЕ предлагай этот товар вообще. Никаких «+2000 ₽ к бюджету».
-2. Если у товара нет цены в результатах — дай одну цифру-ориентир (не выше {budget} ₽)
-   с пометкой «(ориентир)». Диапазоны «от…до» ЗАПРЕЩЕНЫ.
-3. Наличие: у каждого товара строка «Наличие: в наличии» (если в результатах так) или
-   «Наличие: уточняй по ссылке».
-4. Ссылка — из результатов, если это карточка товара.
+1. ЦЕНА: бери ТОЛЬКО из результатов поиска. Если у товара в результатах нет цены —
+   пиши «Цена: уточняется на сайте», НЕ придумывай цифру и НЕ подставляй бюджет.
+   Диапазоны «от…до» и «ориентир» ЗАПРЕЩЕНЫ.
+2. Бюджет до {budget} ₽ — ЖЁСТКИЙ. Если в результатах цена выше {budget} ₽ —
+   НЕ предлагай этот товар.
+3. Наличие: если в результатах указано «в наличии» — пиши «Наличие: в наличии»;
+   если «уточняй по ссылке» — пиши «Наличие: уточняй по ссылке».
+4. Ссылка — ТОЛЬКО из результатов (карточка товара /product/...).
 5. НЕ выдавай заголовок категории за товар.
 6. Формат (строго HTML):
 <b>1. Конкретная модель</b>
 <blockquote>Цена: <b>38 990 ₽</b> · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
+<i>Наличие: ...</i>
 {fps_instruction}
 7. Без вступлений. В конце — одна строка итога.
 8. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
@@ -322,7 +347,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": f"Ты строго соблюдаешь бюджет: ничего дороже {budget} ₽ не предлагаешь. HTML."},
+                {"role": "system", "content": f"Ты строго соблюдаешь бюджет до {budget} ₽ и берёшь цены только из результатов. Ничего не выдумываешь. HTML."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
