@@ -3,6 +3,7 @@ import html
 import logging
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -92,6 +93,26 @@ def clean_preferences(prefs: str) -> str:
     return p
 
 
+def normalize_preferences(category: str, preferences: str) -> str:
+    """Превращает бытовые пожелания в нормальный поисковый запрос."""
+    p = (preferences or "").lower()
+    extras = []
+
+    if any(w in p for w in ["кейс", "кейсе", "футляр", "зарядк"]):
+        extras.append("TWS наушники вкладыши с зарядным кейсом")
+
+    if "беспроводн" in p:
+        extras.append("беспроводные TWS")
+
+    # Если категория — наушники и просят «в кейсе»/TWS
+    if category.lower().startswith("наушник") and any(w in p for w in ["кейс", "tws", "вкладыш"]):
+        extras.append("TWS вкладыши")
+
+    if extras:
+        return ", ".join(extras)
+    return preferences
+
+
 def store_site_filter(store_code: str) -> str:
     return {
         "dns": "site:dns-shop.ru",
@@ -124,8 +145,8 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
         queries.append(f"{base} market.yandex.ru")
 
     seen = set()
-    cards = []      # ссылки на карточки
-    others = []     # категории и прочее
+    cards = []
+    others = []
 
     def _search(q):
         with DDGS() as ddgs:
@@ -174,12 +195,13 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     }
     chosen_store = store_names.get(store_code, "любой магазин")
 
-    search_context, has_cards = await web_search_products(category, preferences, budget, store_code)
+    # Нормализуем пожелания для поиска (в кейсе -> TWS вкладыши и т.п.)
+    search_prefs = normalize_preferences(category, preferences)
+
+    search_context, has_cards = await web_search_products(category, search_prefs, budget, store_code)
 
     if not has_cards:
-        # Нет карточек — не мучаем модель, сразу отдаём ссылки на поиск
-        q = f"{category} {preferences if preferences else ''} до {budget} рублей".strip()
-        from urllib.parse import quote
+        q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
         q_enc = quote(q)
         links = (
             f"<b>Точных карточек товаров в поиске не нашлось.</b>\n\n"
@@ -201,9 +223,16 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Результаты поиска:
 {search_context}
 
+ФОРМ-ФАКТОР (КРИТИЧНО):
+Если пользователь просит «в кейсе» / «TWS» / «вкладыши» — предлагай ТОЛЬКО
+TWS-наушники с зарядным кейсом. Накладные (Sony WH-1000XM, JBL Tune 770NC
+и т.п.) и полноразмерные наушники ЗАПРЕЩЕНЫ — это не то, что просил пользователь.
+
 ПРАВИЛА:
-1. Цена — ТОЛЬКО из сниппета. Нет цены — пиши «Цена: уточняется».
-2. Ссылка — ТОЛЬКО из результатов (предпочтительно /product/...).
+1. Цена — ТОЛЬКО из сниппета. Если цены нет — НЕ пиши «уточняется» на каждый
+   товар, вместо этого в конце добавь одну строку: «Точные цены не указаны
+   в поиске — проверяй по ссылкам».
+2. Ссылка — ТОЛЬКО из результатов поиска (предпочтительно /product/...).
 3. Формат каждого товара (строго HTML):
 <b>1. Название</b>
 <blockquote>Цена: <b>XX XXX ₽</b> · {chosen_store}</blockquote>
@@ -273,7 +302,6 @@ async def cmd_start(message: Message):
         "Нажми кнопку ниже, чтобы начать подбор, или используй /help.",
         reply_markup=kb
     )
-
 
 
 @dp.message(Command("help"))
@@ -397,6 +425,17 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
     search_tasks[user_id] = task
     task.add_done_callback(lambda _: search_tasks.pop(user_id, None))
     await callback.answer()
+
+
+# Fallback: если сообщение пришло вне состояния (например, после рестарта)
+@dp.message(F.text)
+async def fallback_message(message: Message, state: FSMContext):
+    current = await state.get_state()
+    if current is None:
+        await message.answer(
+            "Похоже, опрос был сброшен (бот перезапускался).\n"
+            "Нажми /search, чтобы начать заново."
+        )
 
 
 async def main():
