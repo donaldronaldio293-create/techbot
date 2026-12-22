@@ -137,7 +137,14 @@ def normalize_preferences(category: str, preferences: str) -> str:
     return " ".join(parts)
 
 
-async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
+def parse_price(price_str: str | None) -> int | None:
+    if not price_str:
+        return None
+    digits = re.sub(r"[^\d]", "", price_str)
+    return int(digits) if digits else None
+
+
+async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -161,22 +168,26 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
             chunk = text[m.end():m.end() + 900]
             low_chunk = chunk.lower()
 
-            # Отсекаем явно отсутствующие товары
             if ("нет в наличии" in low_chunk or "под заказ" in low_chunk
                     or "out-of-stock" in low_chunk or "сообщить о поступлении" in low_chunk
                     or "товар недоступен" in low_chunk):
                 continue
 
-            # Требуем признак кнопки «Купить»/«В корзину», иначе не считаем товар доступным
             if "купить" not in low_chunk and "в корзину" not in low_chunk:
                 continue
 
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
-            price = pm.group(1).replace(" ", "") + " ₽" if pm else None
+            price_str = pm.group(1).replace(" ", "") + " ₽" if pm else None
+            price_val = parse_price(price_str)
+
+            # Отсекаем всё дороже бюджета (без допуска, как просили)
+            if price_val is not None and price_val > budget:
+                continue
+
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
 
-            items.append({"title": title, "url": href, "price": price})
+            items.append({"title": title, "url": href, "price": price_str})
             if len(items) >= max_items:
                 break
         return items
@@ -188,7 +199,7 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
 async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
     if store_code in ("dns", "any"):
         q = f"{category} {preferences}".strip()
-        dns_items = await dns_search_products(q)
+        dns_items = await dns_search_products(q, budget)
         if dns_items:
             lines = []
             for it in dns_items:
@@ -265,7 +276,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
         q_enc = quote(q)
         links = (
-            f"<b>В наличии сейчас ничего не нашлось по твоему запросу.</b>\n"
+            f"<b>В наличии в бюджете до {budget} ₽ сейчас ничего не нашлось.</b>\n"
             f"<i>Запрос: {html.escape(q)}</i>\n\n"
             f"Проверь напрямую:\n"
             f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
@@ -278,7 +289,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Ты — эксперт по технике. Выбери 3–4 ЛУЧШИХ товара строго из результатов поиска ниже.
 
 Категория: {category}
-Бюджет: до {budget} ₽
+Бюджет: до {budget} ₽ (ЖЁСТКИЙ ЛИМИТ)
 Пожелания: {preferences if preferences else "нет"}
 Магазин: {chosen_store}
 
@@ -289,29 +300,29 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Если просят «в кейсе» / «TWS» / «вкладыши» — только TWS-наушники с кейсом.
 
 ПРАВИЛА:
-1. Цена — ОДНА цифра. Из результатов, если там есть; если нет — одна цифра-ориентир
+1. ЦЕНА: СТРОГО не выше {budget} ₽. Если цена товара в результатах выше {budget} ₽ —
+   НЕ предлагай этот товар вообще. Никаких «+2000 ₽ к бюджету».
+2. Если у товара нет цены в результатах — дай одну цифру-ориентир (не выше {budget} ₽)
    с пометкой «(ориентир)». Диапазоны «от…до» ЗАПРЕЩЕНЫ.
-2. Наличие: у каждого товара обязательно строка «Наличие: в наличии» или
-   «Наличие: уточняй по ссылке» в зависимости от того, что в результатах.
-   Если в результатах «уточняй по ссылке» — так и пиши.
-3. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
-   по конкретной модели.
-4. НЕ выдавай заголовок категории за товар.
-5. Формат (строго HTML):
+3. Наличие: у каждого товара строка «Наличие: в наличии» (если в результатах так) или
+   «Наличие: уточняй по ссылке».
+4. Ссылка — из результатов, если это карточка товара.
+5. НЕ выдавай заголовок категории за товар.
+6. Формат (строго HTML):
 <b>1. Конкретная модель</b>
 <blockquote>Цена: <b>38 990 ₽</b> · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
 {fps_instruction}
-6. Без вступлений. В конце — одна строка итога.
-7. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
+7. Без вступлений. В конце — одна строка итога.
+8. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой."},
+                {"role": "system", "content": f"Ты строго соблюдаешь бюджет: ничего дороже {budget} ₽ не предлагаешь. HTML."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
@@ -376,7 +387,7 @@ async def cmd_help(message: Message):
         "• Подбирать технику по бюджету и задачам\n"
         "• Учитывать бренд и пожелания\n"
         "• Для игровых — показывать ориентировочный FPS в играх\n"
-        "• Проверять наличие в DNS\n\n"
+        "• Строго соблюдать бюджет\n\n"
         "Команды:\n"
         "/search — начать подбор техники\n"
         "/cancel — отменить текущий поиск\n"
