@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO)
 import os
 
 TOKEN = os.getenv("BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
 if not TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("Задай BOT_TOKEN и GEMINI_API_KEY")
