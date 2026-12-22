@@ -1,3 +1,2 @@
 aiogram
-google-genai
-requests
+openai
