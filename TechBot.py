@@ -101,7 +101,10 @@ def store_site_filter(store_code: str) -> str:
     }.get(store_code, "")
 
 
-async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> str:
+async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
+    """
+    Возвращает (текст_с_результатами, есть_ли_карточки_товаров).
+    """
     site = {
         "dns": "dns-shop.ru",
         "ozon": "ozon.ru",
@@ -110,21 +113,23 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     }.get(store_code, "")
 
     base = " ".join(p for p in [category, preferences] if p).strip()
-    # Дополнительно подсказываем поисковику, что нам нужны карточки товаров
+
     queries = []
     if site:
-        queries.append(f"купить {base} site:{site} product")
-        queries.append(f"{base} цена отзывы site:{site}")
+        queries.append(f"{base} купить site:{site}")
+        queries.append(f"{base} цена site:{site}")
     else:
-        queries.append(f"купить {base} dns-shop ozon price product")
-        queries.append(f"{base} цена купить")
+        queries.append(f"{base} купить dns-shop.ru")
+        queries.append(f"{base} цена ozon.ru")
+        queries.append(f"{base} market.yandex.ru")
 
     seen = set()
-    lines = []
+    cards = []      # ссылки на карточки
+    others = []     # категории и прочее
 
     def _search(q):
         with DDGS() as ddgs:
-            return list(ddgs.text(q, max_results=10))
+            return list(ddgs.text(q, max_results=8))
 
     for q in queries:
         try:
@@ -140,22 +145,20 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
             seen.add(href)
 
             low = href.lower()
-            # Оставляем только карточки товаров, выкидываем каталоги
-            if "/catalog/" in low and "/product/" not in low:
-                continue
-            if "/category/" in low and "/product/" not in low:
-                continue
-            if not any(x in low for x in ["/product", "product--"]):
-                continue
-
             title = r.get("title", "")
             body = (r.get("body", "") or "")[:250]
-            lines.append(f"- {title}\n  URL: {href}\n  {body}")
+            item = f"- {title}\n  URL: {href}\n  {body}"
 
-    if not lines:
-        return ""
+            if "/product" in low or "product--" in low or "/goods/" in low:
+                cards.append(item)
+            else:
+                others.append(item)
 
-    return "\n".join(lines[:10])
+    all_items = cards + others
+    if not all_items:
+        return "", False
+
+    return "\n".join(all_items[:10]), bool(cards)
 
 
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
@@ -171,43 +174,50 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     }
     chosen_store = store_names.get(store_code, "любой магазин")
 
-    search_context = await web_search_products(category, preferences, budget, store_code)
+    search_context, has_cards = await web_search_products(category, preferences, budget, store_code)
+
+    if not has_cards:
+        # Нет карточек — не мучаем модель, сразу отдаём ссылки на поиск
+        q = f"{category} {preferences if preferences else ''} до {budget} рублей".strip()
+        from urllib.parse import quote
+        q_enc = quote(q)
+        links = (
+            f"<b>Точных карточек товаров в поиске не нашлось.</b>\n\n"
+            f"Попробуй посмотреть напрямую по фильтрам:\n"
+            f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
+            f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
+            f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
+        )
+        return split_text(links, TELEGRAM_LIMIT)
 
     prompt = f"""
-Ты — эксперт по технике. Твоя задача — выбрать 3–4 ЛУЧШИХ товара из результатов поиска ниже и красиво оформить их для Telegram (HTML).
+Ты — эксперт по технике. Выбери 3–4 ЛУЧШИХ товара строго из результатов поиска ниже.
 
-Параметры:
 Категория: {category}
 Бюджет: до {budget} ₽
 Пожелания: {preferences if preferences else "нет"}
 Магазин: {chosen_store}
 
-Результаты поиска (ссылки и сниппеты):
-{search_context if search_context else "Точных карточек не найдено."}
+Результаты поиска:
+{search_context}
 
-КРИТИЧЕСКИЕ ПРАВИЛА:
-1. ЦЕНА: Бери цену ТОЛЬКО из сниппетов выше. Если в сниппете цены нет — не выдумывай диапазон «ориентировочно 2 000–3 000». Пиши «Цена: уточняется на сайте». НИКАКИХ выдуманных цен!
-2. ССЫЛКА: Бери ссылку ТОЛЬКО из результатов выше. Если это не ссылка на карточку товара (/product/... или product--...), НЕ используй её как ссылку на товар. Лучше оставь одну ссылку на поиск по магазину, если карточек нет.
-3. НИКАКОГО МОДЕЛЬНОГО РЯДА: не пиши «Realme Buds T110 / T300» — выбирай один конкретный товар.
-4. Если в результатах нет карточек товаров — ответь ровно 1 абзацем: «Не нашёл конкретных карточек товаров в поиске. Вот ссылка на каталог: <a href="...">открыть каталог</a>». Никаких списков моделей и выдуманных цен.
-
-Формат каждого товара (строго HTML, для parse_mode="HTML"):
-<b>1. Название товара</b>
-<blockquote>Цена: <b>XX XXX ₽</b> · Магазин: {chosen_store}</blockquote>
-<i>Кратко (1 предложение), почему подходит именно этот вариант под запрос пользователя.</i>
+ПРАВИЛА:
+1. Цена — ТОЛЬКО из сниппета. Нет цены — пиши «Цена: уточняется».
+2. Ссылка — ТОЛЬКО из результатов (предпочтительно /product/...).
+3. Формат каждого товара (строго HTML):
+<b>1. Название</b>
+<blockquote>Цена: <b>XX XXX ₽</b> · {chosen_store}</blockquote>
+<i>Одно короткое предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
-
-Разделяй товары пустой строкой. В конце — одна короткая строка с итогом жирным:
-<blockquote>💡 <b>Итог:</b> Лучший выбор — [модель] за [цена].</blockquote>
-
-Пиши только HTML (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown (**, __, []()). Без вступлений вроде «Вот подборка».
+4. Без вступлений и длинных обоснований. В конце — одна строка итога.
+5. Только HTML-теги (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Ты оформляешь ответ строго в HTML-тегах Telegram и не выдумываешь цены."},
+                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram, не выдумывай цены."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
