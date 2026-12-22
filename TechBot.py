@@ -224,7 +224,6 @@ async def fetch_product_price_and_stock(url: str) -> tuple[str | None, bool]:
 
 
 async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
-    # Без сортировки по возрастанию — идём по релевантности/популярности
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -403,9 +402,9 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         q_enc = quote(q)
         min_seg = int(budget * 0.7)
 
-        dns_url = f"https://www.dns-shop.ru/search/?q={q_enc}"
-        ozon_url = f"https://www.ozon.ru/search/?text={q_enc}&sorting=price_desc"
-        ym_url = f"https://market.yandex.ru/search?text={q_enc}&how=aprice"
+        dns_all = f"https://www.dns-shop.ru/search/?q={q_enc}"
+        ozon_all = f"https://www.ozon.ru/search/?text={q_enc}&sorting=price_desc"
+        ym_all = f"https://market.yandex.ru/search?text={q_enc}&how=aprice"
 
         fallback_prompt = f"""
 Ты — эксперт по технике. Подбери 3–4 ЛУЧШИЕ модели категории «{category}»
@@ -416,34 +415,40 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 ПРАВИЛА:
 1. Только реальные конкретные модели, которые реально стоят в сегменте {min_seg}–{budget} ₽ на рынке РФ.
    Не предлагай ультрабюджетные модели намного дешевле {min_seg} ₽
-   и не предлагай топовые модели дороже {budget} ₽ (например, i9-14900K при бюджете 10000 ₽).
-2. НЕ пиши цены вообще — просто перечисли модели и коротко (1 предложение), почему подходит.
+   и не предлагай топовые модели дороже {budget} ₽.
+2. НЕ пиши цены — перечисли модели и коротко (1 предложение), почему подходит.
 3. НЕ пиши «в наличии».
-4. Формат (строго HTML):
+4. У КАЖДОЙ модели ОБЯЗАТЕЛЬНО должна быть своя ссылка на поиск по её ТОЧНОМУ названию.
+   Ссылки формируй так (подставь точное название модели, заменив пробелы на %20):
+   DNS: https://www.dns-shop.ru/search/?q=НАЗВАНИЕ%20МОДЕЛИ
+   Ozon: https://www.ozon.ru/search/?text=НАЗВАНИЕ%20МОДЕЛИ
+   Яндекс Маркет: https://market.yandex.ru/search?text=НАЗВАНИЕ%20МОДЕЛИ
+5. Формат (строго HTML):
 <b>1. Модель</b>
 <i>Одно предложение, почему подходит.</i>
+<a href="https://www.dns-shop.ru/search/?q=МОДЕЛЬ">🔍 Найти в DNS</a> · <a href="https://www.ozon.ru/search/?text=МОДЕЛЬ">🔍 Найти в Ozon</a>
 {fps_instruction}
-5. В конце — одна строка: «Цены и наличие смотри по ссылкам ниже».
+6. В конце — одна строка: «Цены и наличие смотри по ссылкам выше».
 """
         try:
             response = await ai_client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": f"Ты называешь реальные модели в сегменте {min_seg}–{budget} ₽. HTML."},
+                    {"role": "system", "content": f"Ты называешь реальные модели в сегменте {min_seg}–{budget} ₽ и даёшь ссылку на каждую модель. HTML."},
                     {"role": "user", "content": fallback_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=1200,
+                max_tokens=1400,
             )
             models_text = (response.choices[0].message.content or "").strip()
         except Exception as e:
             models_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
 
         links = (
-            f"\n\n🔗 <b>Проверить цены и наличие:</b>\n"
-            f"• <a href=\"{dns_url}\">DNS — {html.escape(category)} до {budget} ₽</a>\n"
-            f"• <a href=\"{ozon_url}\">Ozon — {html.escape(category)} до {budget} ₽</a>\n"
-            f"• <a href=\"{ym_url}\">Яндекс Маркет — {html.escape(category)} до {budget} ₽</a>"
+            f"\n\n🔗 <b>Посмотреть все варианты с ценами:</b>\n"
+            f"• <a href=\"{dns_all}\">DNS — {html.escape(category)} до {budget} ₽</a>\n"
+            f"• <a href=\"{ozon_all}\">Ozon — {html.escape(category)} до {budget} ₽</a>\n"
+            f"• <a href=\"{ym_all}\">Яндекс Маркет — {html.escape(category)} до {budget} ₽</a>"
         )
 
         full = (
