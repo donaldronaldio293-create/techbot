@@ -157,11 +157,20 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
             href = "https://www.dns-shop.ru" + m.group(1)
             if any(i["url"] == href for i in items):
                 continue
-            chunk = text[m.end():m.end() + 800]
+
+            chunk = text[m.end():m.end() + 900]
+            low_chunk = chunk.lower()
+
+            # Отсекаем явно отсутствующие товары
+            if ("нет в наличии" in low_chunk or "под заказ" in low_chunk
+                    or "out-of-stock" in low_chunk or "сообщить о поступлении" in low_chunk):
+                continue
+
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
             price = pm.group(1).replace(" ", "") + " ₽" if pm else None
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
+
             items.append({"title": title, "url": href, "price": price})
             if len(items) >= max_items:
                 break
@@ -179,7 +188,7 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
             lines = []
             for it in dns_items:
                 price = it["price"] if it["price"] else "цена уточняется"
-                lines.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price}")
+                lines.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price}\n  Наличие: в наличии")
             return "\n".join(lines), True
 
     if store_code in ("any", "ozon", "ym"):
@@ -212,7 +221,7 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
                     continue
                 title = r.get("title", "")
                 body = (r.get("body", "") or "")[:200]
-                items.append(f"- {title}\n  URL: {href}\n  {body}")
+                items.append(f"- {title}\n  URL: {href}\n  {body}\n  Наличие: уточняй по ссылке")
 
         if items:
             return "\n".join(items[:10]), True
@@ -249,7 +258,6 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 
     if not has_items:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
-        q_enc = quote(q)
 
         fallback_prompt = f"""
 Ты — эксперт по технике. Назови 3–4 конкретные модели категории «{category}» в бюджете до {budget} ₽.
@@ -259,23 +267,26 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 ПРАВИЛА:
 1. Только реальные конкретные модели. НИКАКИХ «Категория видеокарт».
 2. Цена — ОДНА цифра: «79 990 ₽ (ориентир)». Диапазоны «75 000–85 000» ЗАПРЕЩЕНЫ.
-3. Ссылка — на поиск по КОНКРЕТНОЙ модели, а не по общему запросу.
+3. Наличие: ты НЕ знаешь текущего наличия на складах. НЕ пиши «в наличии».
+   В конце каждого товара обязательно пиши: «наличие — уточняй по ссылке».
+4. Ссылка — на поиск по КОНКРЕТНОЙ модели, а не по общему запросу.
    Пример для DNS: https://www.dns-shop.ru/search/?q=ARDOR%20GAMING%20NEO%20G15
    для Ozon: https://www.ozon.ru/search/?text=ARDOR%20GAMING%20NEO%20G15
    для Маркета: https://market.yandex.ru/search?text=ARDOR%20GAMING%20NEO%20G15
-4. Формат (строго HTML):
+5. Формат (строго HTML):
 <b>1. Модель</b>
 <blockquote>Цена: <b>79 990 ₽</b> (ориентир) · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА_НА_МОДЕЛЬ">👉 Открыть</a>
+<i>наличие — уточняй по ссылке</i>
 {fps_instruction}
-5. Без длинных вступлений. Только HTML.
+6. Без длинных вступлений. Только HTML.
 """
         try:
             response = await ai_client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": "Ты кратко называешь реальные модели, одну цену и FPS. HTML."},
+                    {"role": "system", "content": "Ты кратко называешь реальные модели, одну цену и FPS. Наличие не выдумываешь. HTML."},
                     {"role": "user", "content": fallback_prompt}
                 ],
                 temperature=0.3,
@@ -286,7 +297,8 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             fallback_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
 
         header = (
-            f"<b>Карточек товаров в поиске не нашлось — вот подбор моделей под бюджет.</b>\n"
+            f"<b>Карточек с подтверждённым наличием не нашлось — вот модели под бюджет.</b>\n"
+            f"<i>Наличие нужно проверить по ссылкам (поиск не подтверждает склад).</i>\n"
             f"<i>Запрос: {html.escape(q)}</i>\n\n"
         )
         full = header + fallback_text + "\n\n<i>Цены ориентировочные — проверяй на сайтах магазинов.</i>"
@@ -309,24 +321,29 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 ПРАВИЛА:
 1. Цена — ОДНА цифра. Из результатов, если там есть; если нет — одна цифра-ориентир
    с пометкой «(ориентир)». Диапазоны «от…до» ЗАПРЕЩЕНЫ.
-2. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
+2. Наличие: предлагай товар ТОЛЬКО если в результатах есть «Наличие: в наличии».
+   Если написано «уточняй по ссылке» или наличие не подтверждено — пометь
+   «наличие — уточняй по ссылке». Если явно «нет в наличии» / «под заказ» —
+   НЕ предлагай этот товар вообще.
+3. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
    по конкретной модели.
-3. НЕ выдавай заголовок категории за товар.
-4. Формат (строго HTML):
+4. НЕ выдавай заголовок категории за товар.
+5. Формат (строго HTML):
 <b>1. Конкретная модель</b>
 <blockquote>Цена: <b>38 990 ₽</b> · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
+<i>наличие — уточняй по ссылке</i>
 {fps_instruction}
-5. Без вступлений. В конце — одна строка итога.
-6. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
+6. Без вступлений. В конце — одна строка итога.
+7. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой, без диапазонов."},
+                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой. Наличие не выдумывай."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
@@ -390,7 +407,8 @@ async def cmd_help(message: Message):
         "📋 <b>Что я умею:</b>\n"
         "• Подбирать технику по бюджету и задачам\n"
         "• Учитывать бренд и пожелания\n"
-        "• Для игровых — показывать ориентировочный FPS в играх\n\n"
+        "• Для игровых — показывать ориентировочный FPS в играх\n"
+        "• Проверять наличие в DNS\n\n"
         "Команды:\n"
         "/search — начать подбор техники\n"
         "/cancel — отменить текущий поиск\n"
