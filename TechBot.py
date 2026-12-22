@@ -165,6 +165,10 @@ def parse_price(price_str: str | None) -> int | None:
     return int(digits) if digits else None
 
 
+def min_allowed_price(budget: int) -> int:
+    return int(budget * 0.5) if budget >= 3000 else 0
+
+
 def extract_price_from_chunk(chunk: str) -> str | None:
     m = re.search(r'(\d[\d\s\u00a0]{2,})\s*₽', chunk)
     if m:
@@ -179,10 +183,6 @@ def extract_price_from_chunk(chunk: str) -> str | None:
 
 
 async def fetch_product_price_and_stock(url: str) -> tuple[str | None, bool]:
-    """
-    Заходит на карточку товара DNS и достаёт цену + наличие.
-    Возвращает (price_str | None, in_stock).
-    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -224,12 +224,15 @@ async def fetch_product_price_and_stock(url: str) -> tuple[str | None, bool]:
 
 
 async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
-    url = f"https://www.dns-shop.ru/search/?q={quote(query)}&order=price-asc"
+    # Без сортировки по возрастанию — идём по релевантности/популярности
+    url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
         "Accept-Language": "ru-RU,ru;q=0.9",
     }
+    min_price = min_allowed_price(budget)
+
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
             r = await client.get(url, headers=headers)
@@ -268,7 +271,7 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
             if not in_stock:
                 continue
             price_val = parse_price(price_str)
-            if price_val is None or price_val > budget:
+            if price_val is None or price_val > budget or price_val < min_price:
                 continue
             items.append({"title": c["title"], "url": c["url"], "price": price_str})
             if len(items) >= max_items:
@@ -283,14 +286,16 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
 
 async def ddg_search_products(category: str, preferences: str, budget: int, site: str, max_items: int = 8) -> list[dict]:
     base = f"{category} {preferences}".strip()
+    min_price = min_allowed_price(budget)
+
     queries = []
     if site:
-        queries.append(f"{base} купить site:{site}")
+        queries.append(f"{base} до {budget} рублей купить site:{site}")
         queries.append(f"{base} цена site:{site}")
     else:
-        queries.append(f"{base} купить dns-shop.ru")
-        queries.append(f"{base} цена ozon.ru")
-        queries.append(f"{base} market.yandex.ru")
+        queries.append(f"{base} до {budget} рублей купить dns-shop.ru")
+        queries.append(f"{base} до {budget} рублей купить ozon.ru")
+        queries.append(f"{base} до {budget} рублей market.yandex.ru")
 
     seen = set()
     items = []
@@ -321,14 +326,10 @@ async def ddg_search_products(category: str, preferences: str, budget: int, site
                 continue
             price_str = pm.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
             price_val = parse_price(price_str)
-            if price_val is None or price_val > budget:
+            if price_val is None or price_val > budget or price_val < min_price:
                 continue
 
-            items.append({
-                "title": title,
-                "url": href,
-                "price": price_str,
-            })
+            items.append({"title": title, "url": href, "price": price_str})
             if len(items) >= max_items:
                 break
         if len(items) >= max_items:
@@ -400,20 +401,22 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     if not has_items:
         q = f"{category} {search_prefs if search_prefs else ''}".strip()
         q_enc = quote(q)
+        min_seg = int(budget * 0.7)
 
-        dns_url = f"https://www.dns-shop.ru/search/?q={q_enc}&order=price-asc"
-        ozon_url = f"https://www.ozon.ru/search/?text={q_enc}&sorting=price"
+        dns_url = f"https://www.dns-shop.ru/search/?q={q_enc}"
+        ozon_url = f"https://www.ozon.ru/search/?text={q_enc}&sorting=price_desc"
         ym_url = f"https://market.yandex.ru/search?text={q_enc}&how=aprice"
 
         fallback_prompt = f"""
-Ты — эксперт по технике. Назови 3–4 реальные модели категории «{category}» в бюджете до {budget} ₽.
+Ты — эксперт по технике. Подбери 3–4 ЛУЧШИЕ модели категории «{category}»
+в ценовом сегменте от {min_seg} до {budget} ₽.
 Пожелания: {preferences if preferences else "нет"}.
 Магазин: {chosen_store}.
 
 ПРАВИЛА:
-1. Только реальные конкретные модели, которые реально стоят НЕ ДОРОЖЕ {budget} ₽ на рынке РФ.
-   НЕ предлагай i9-14900K или Ryzen 9 9950X3D при бюджете 10000 ₽ — они стоят в разы дороже.
-   Если не уверен в цене — выбери более простые/дешёвые модели (например, для 10к — Ryzen 5 5500/5600, i3-12100F, i5-10400F).
+1. Только реальные конкретные модели, которые реально стоят в сегменте {min_seg}–{budget} ₽ на рынке РФ.
+   Не предлагай ультрабюджетные модели намного дешевле {min_seg} ₽
+   и не предлагай топовые модели дороже {budget} ₽ (например, i9-14900K при бюджете 10000 ₽).
 2. НЕ пиши цены вообще — просто перечисли модели и коротко (1 предложение), почему подходит.
 3. НЕ пиши «в наличии».
 4. Формат (строго HTML):
@@ -426,7 +429,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             response = await ai_client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": f"Ты называешь реальные модели, которые точно укладываются в бюджет до {budget} ₽. HTML."},
+                    {"role": "system", "content": f"Ты называешь реальные модели в сегменте {min_seg}–{budget} ₽. HTML."},
                     {"role": "user", "content": fallback_prompt}
                 ],
                 temperature=0.3,
@@ -437,7 +440,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             models_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
 
         links = (
-            f"\n\n🔗 <b>Проверить цены и наличие (сортировка по цене):</b>\n"
+            f"\n\n🔗 <b>Проверить цены и наличие:</b>\n"
             f"• <a href=\"{dns_url}\">DNS — {html.escape(category)} до {budget} ₽</a>\n"
             f"• <a href=\"{ozon_url}\">Ozon — {html.escape(category)} до {budget} ₽</a>\n"
             f"• <a href=\"{ym_url}\">Яндекс Маркет — {html.escape(category)} до {budget} ₽</a>"
@@ -467,7 +470,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 
 ПРАВИЛА:
 1. ЦЕНА: бери ТОЛЬКО из результатов поиска. Если у товара в результатах НЕТ цены —
-   НЕ предлагай этот товар вообще (он не прошёл фильтр).
+   НЕ предлагай этот товар вообще.
 2. Бюджет до {budget} ₽ — ЖЁСТКИЙ. Если в результатах цена выше {budget} ₽ —
    НЕ предлагай этот товар.
 3. Наличие: если в результатах указано «в наличии» — пиши «Наличие: в наличии»;
