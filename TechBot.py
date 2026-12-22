@@ -94,23 +94,40 @@ def clean_preferences(prefs: str) -> str:
 
 
 def normalize_preferences(category: str, preferences: str) -> str:
-    """Превращает бытовые пожелания в нормальный поисковый запрос."""
+    """Переводим бытовые пожелания в товарный поисковый запрос."""
     p = (preferences or "").lower()
-    extras = []
+    cat = category.lower()
+    parts = []
 
-    if any(w in p for w in ["кейс", "кейсе", "футляр", "зарядк"]):
-        extras.append("TWS наушники вкладыши с зарядным кейсом")
+    # --- Наушники ---
+    if "наушник" in cat:
+        if any(w in p for w in ["кейс", "кейсе", "футляр", "зарядк", "tws"]):
+            parts.append("TWS наушники вкладыши с зарядным кейсом")
+        elif "беспроводн" in p:
+            parts.append("беспроводные наушники")
 
-    if "беспроводн" in p:
-        extras.append("беспроводные TWS")
+    # --- Видеокарты ---
+    if "видеокарт" in cat or "gpu" in cat:
+        if "nvidia" in p or "нвидиа" in p:
+            parts.append("GeForce RTX")
+        elif "amd" in p or "радеон" in p or "radeon" in p:
+            parts.append("Radeon RX")
+        if "игров" in p or "фпс" in p or "fps" in p:
+            parts.append("игровая")
 
-    # Если категория — наушники и просят «в кейсе»/TWS
-    if category.lower().startswith("наушник") and any(w in p for w in ["кейс", "tws", "вкладыш"]):
-        extras.append("TWS вкладыши")
+    # --- Смартфоны / ноутбуки ---
+    if "смартфон" in cat or "телефон" in cat:
+        if "samsung" in p or "самсунг" in p:
+            parts.append("Samsung")
+        if "iphone" in p or "айфон" in p:
+            parts.append("iPhone")
 
-    if extras:
-        return ", ".join(extras)
-    return preferences
+    if not parts:
+        stop = {"хороший", "хорошая", "хорошее", "для", "и", "с", "на", "в", "до", "рублей", "руб"}
+        words = [w.strip(",.!?") for w in (preferences or "").split() if w.lower() not in stop]
+        return " ".join(words[:3])
+
+    return " ".join(parts)
 
 
 def store_site_filter(store_code: str) -> str:
@@ -123,9 +140,6 @@ def store_site_filter(store_code: str) -> str:
 
 
 async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
-    """
-    Возвращает (текст_с_результатами, есть_ли_карточки_товаров).
-    """
     site = {
         "dns": "dns-shop.ru",
         "ozon": "ozon.ru",
@@ -133,12 +147,15 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
         "any": "",
     }.get(store_code, "")
 
-    base = " ".join(p for p in [category, preferences] if p).strip()
+    base = f"{category} {preferences}".strip()
 
     queries = []
     if site:
+        queries.append(f"{base} site:{site} product")
         queries.append(f"{base} купить site:{site}")
-        queries.append(f"{base} цена site:{site}")
+        if preferences:
+            first_word = preferences.split()[0]
+            queries.append(f"{category} {first_word} site:{site}")
     else:
         queries.append(f"{base} купить dns-shop.ru")
         queries.append(f"{base} цена ozon.ru")
@@ -164,7 +181,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
             if not href or href in seen:
                 continue
             seen.add(href)
-
             low = href.lower()
             title = r.get("title", "")
             body = (r.get("body", "") or "")[:250]
@@ -178,7 +194,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     all_items = cards + others
     if not all_items:
         return "", False
-
     return "\n".join(all_items[:10]), bool(cards)
 
 
@@ -195,9 +210,7 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     }
     chosen_store = store_names.get(store_code, "любой магазин")
 
-    # Нормализуем пожелания для поиска (в кейсе -> TWS вкладыши и т.п.)
     search_prefs = normalize_preferences(category, preferences)
-
     search_context, has_cards = await web_search_products(category, search_prefs, budget, store_code)
 
     if not has_cards:
@@ -427,7 +440,6 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# Fallback: если сообщение пришло вне состояния (например, после рестарта)
 @dp.message(F.text)
 async def fallback_message(message: Message, state: FSMContext):
     current = await state.get_state()
