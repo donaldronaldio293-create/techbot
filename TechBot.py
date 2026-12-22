@@ -17,6 +17,7 @@ from ddgs import DDGS
 
 logging.basicConfig(level=logging.INFO)
 
+# ---- .env ----
 env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -371,10 +372,6 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
 
 
 def ensure_model_links(text: str, store_code: str) -> str:
-    """
-    Пост-обработка: если под моделью нет ссылки на её поиск — добавляем.
-    Ищем строки вида '<b>1. Название модели</b>' и проверяем, есть ли после них <a href=...>.
-    """
     store_urls = {
         "dns": "https://www.dns-shop.ru/search/?q={q}",
         "ozon": "https://www.ozon.ru/search/?text={q}",
@@ -392,7 +389,6 @@ def ensure_model_links(text: str, store_code: str) -> str:
         m = re.match(r'^\s*<b>\s*\d+\.\s*(.+?)</b>\s*$', line)
         if m:
             title = re.sub(r'<[^>]+>', '', m.group(1)).strip()
-            # смотрим следующие 4 строки, есть ли там ссылка
             lookahead = "\n".join(lines[i + 1:i + 5]) if i + 1 < len(lines) else ""
             if "href=" not in lookahead and title:
                 q_enc = quote(title)
@@ -716,4 +712,19 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
             for part in parts:
                 await callback.message.answer(part, parse_mode="HTML")
         except asyncio.CancelledError:
-           
+            logging.info("Поиск отменён пользователем %s", user_id)
+            raise
+        except Exception as e:
+            logging.exception("Ошибка run_search")
+            try:
+                await callback.message.answer(f"⚠️ Ошибка поиска: {html.escape(str(e))}")
+            except Exception:
+                pass
+
+    task = asyncio.create_task(run_search())
+    search_tasks[user_id] = task
+    task.add_done_callback(lambda _: search_tasks.pop(user_id, None))
+    await callback.answer()
+
+
+@
