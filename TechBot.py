@@ -138,7 +138,6 @@ def normalize_preferences(category: str, preferences: str) -> str:
 
 
 async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
-    """Парсит поисковую выдачу DNS: карточка + ОДНА конкретная цена."""
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -242,10 +241,10 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     fps_instruction = ""
     if gaming:
         fps_instruction = (
-            "\nFPS-БЛОК (ОБЯЗАТЕЛЬНО для каждой модели):\n"
-            "Дай по одной строке на популярные игры, формат:\n"
-            "<code>CS2: ~250 FPS | Cyberpunk 2077: ~70 FPS | GTA V: ~120 FPS</code>\n"
-            "(1080p, high/ultra). Значения — реалистичные ориентиры для этой модели.\n"
+            "\nFPS-БЛОК (ОБЯЗАТЕЛЬНО, сразу после описания каждой модели):\n"
+            "<code>1080p: CS2 ~220 | Cyberpunk 2077 ~55 | GTA V ~100</code>\n"
+            "Значения реалистичные. Для RTX 4060: CS2 ~220, Cyberpunk ~55-60, GTA V ~100.\n"
+            "Фразы вида «100+ FPS на высоких» ЗАПРЕЩЕНЫ. Пиши только конкретные цифры по играм.\n"
         )
 
     if not has_items:
@@ -258,18 +257,17 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Магазин: {chosen_store}.
 
 ПРАВИЛА:
-1. Названия моделей — реальные и конкретные. НИКАКИХ «Категория видеокарт».
-2. Цена — ОДНА конкретная цифра (например, 38 990 ₽), БЕЗ диапазонов «от…до».
-   Это ориентир — в конце строки пометь «(ориентир)».
-3. Ссылка — на поиск по магазину с этой конкретной моделью:
-   DNS: https://www.dns-shop.ru/search/?q={q_enc}
-   Ozon: https://www.ozon.ru/search/?text={q_enc}
-   Яндекс Маркет: https://market.yandex.ru/search?text={q_enc}
+1. Только реальные конкретные модели. НИКАКИХ «Категория видеокарт».
+2. Цена — ОДНА цифра: «79 990 ₽ (ориентир)». Диапазоны «75 000–85 000» ЗАПРЕЩЕНЫ.
+3. Ссылка — на поиск по КОНКРЕТНОЙ модели, а не по общему запросу.
+   Пример для DNS: https://www.dns-shop.ru/search/?q=ARDOR%20GAMING%20NEO%20G15
+   для Ozon: https://www.ozon.ru/search/?text=ARDOR%20GAMING%20NEO%20G15
+   для Маркета: https://market.yandex.ru/search?text=ARDOR%20GAMING%20NEO%20G15
 4. Формат (строго HTML):
-<b>1. Конкретная модель</b>
-<blockquote>Цена: <b>38 990 ₽</b> (ориентир) · {chosen_store}</blockquote>
+<b>1. Модель</b>
+<blockquote>Цена: <b>79 990 ₽</b> (ориентир) · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
-<a href="ССЫЛКА">👉 Открыть</a>
+<a href="ССЫЛКА_НА_МОДЕЛЬ">👉 Открыть</a>
 {fps_instruction}
 5. Без длинных вступлений. Только HTML.
 """
@@ -309,11 +307,10 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 Если просят «в кейсе» / «TWS» / «вкладыши» — только TWS-наушники с кейсом.
 
 ПРАВИЛА:
-1. Цена — ОДНА конкретная цифра. Из результатов, если там есть; если нет — дай
-   одну конкретную цифру-ориентир с пометкой «(ориентир)».
-   НИКАКИХ диапазонов «от 20 000 до 30 000 ₽».
+1. Цена — ОДНА цифра. Из результатов, если там есть; если нет — одна цифра-ориентир
+   с пометкой «(ориентир)». Диапазоны «от…до» ЗАПРЕЩЕНЫ.
 2. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
-   по этой конкретной модели.
+   по конкретной модели.
 3. НЕ выдавай заголовок категории за товар.
 4. Формат (строго HTML):
 <b>1. Конкретная модель</b>
