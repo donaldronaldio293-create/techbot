@@ -166,27 +166,20 @@ def parse_price(price_str: str | None) -> int | None:
 
 
 def extract_price_from_chunk(chunk: str) -> str | None:
-    """Пытается вытащить цену из чанка HTML в разных форматах DNS."""
-    # 1) 38 990 ₽ / 38990₽ / 38&nbsp;990 ₽
     m = re.search(r'(\d[\d\s\u00a0]{2,})\s*₽', chunk)
     if m:
         return m.group(1).replace("\u00a0", "").replace(" ", "") + " ₽"
-
-    # 2) "price": 38990 или "price": "38990"
     m = re.search(r'"price"\s*:\s*"?(\d{3,})"?', chunk, re.IGNORECASE)
     if m:
         return m.group(1) + " ₽"
-
-    # 3) data-price="38990"
     m = re.search(r'data-price\s*=\s*["\']?(\d{3,})', chunk, re.IGNORECASE)
     if m:
         return m.group(1) + " ₽"
-
     return None
 
 
 async def dns_search_products(query: str, budget: int, max_items: int = 6) -> list[dict]:
-    url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
+    url = f"https://www.dns-shop.ru/search/?q={quote(query)}&order=price-asc"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -221,7 +214,6 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
             if title == "Товар DNS":
-                # попробуем title из <a ... title="...">
                 tm2 = re.search(r'<a[^>]+title="([^"]+)"', chunk)
                 if tm2:
                     title = tm2.group(1).strip()
@@ -238,7 +230,6 @@ async def dns_search_products(query: str, budget: int, max_items: int = 6) -> li
 
 
 async def ddg_search_products(category: str, preferences: str, budget: int, site: str, max_items: int = 8) -> list[dict]:
-    """Ищет карточки через DDG, пытается достать цену из сниппета. Если цены нет — берёт как «уточняется»."""
     base = f"{category} {preferences}".strip()
     queries = []
     if site:
@@ -285,7 +276,6 @@ async def ddg_search_products(category: str, preferences: str, budget: int, site
                 "title": title,
                 "url": href,
                 "price": price_str,
-                "in_stock": "уточняй по ссылке",
             })
             if len(items) >= max_items:
                 break
@@ -306,20 +296,22 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
 
     items = []
 
-    # 1) Для DNS/any сначала пробуем прямой парсер DNS
     if store_code in ("dns", "any"):
         q = f"{category} {preferences}".strip()
         dns_items = await dns_search_products(q, budget)
         if dns_items:
             for it in dns_items:
-                items.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}\n  Наличие: в наличии")
+                items.append(
+                    f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}\n  Наличие: в наличии"
+                )
 
-    # 2) Если ничего нет — DDG (для выбранного магазина или any)
     if not items:
         ddg_items = await ddg_search_products(category, preferences, budget, site)
         for it in ddg_items:
             price_str = it["price"] if it["price"] else "цена уточняется"
-            items.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке")
+            items.append(
+                f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price_str}\n  Наличие: уточняй по ссылке"
+            )
 
     if not items:
         return "", False
@@ -355,18 +347,56 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
         )
 
     if not has_items:
-        q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
+        q = f"{category} {search_prefs if search_prefs else ''}".strip()
         q_enc = quote(q)
+
+        dns_url = f"https://www.dns-shop.ru/search/?q={q_enc}&order=price-asc"
+        ozon_url = f"https://www.ozon.ru/search/?text={q_enc}&sorting=price"
+        ym_url = f"https://market.yandex.ru/search?text={q_enc}&how=aprice"
+
+        fallback_prompt = f"""
+Ты — эксперт по технике. Назови 3–4 реальные модели категории «{category}» в бюджете до {budget} ₽.
+Пожелания: {preferences if preferences else "нет"}.
+Магазин: {chosen_store}.
+
+ПРАВИЛА:
+1. Только реальные конкретные модели. НИКАКИХ «Категория ...».
+2. НЕ пиши цены вообще — просто перечисли модели и коротко (1 предложение), почему подходит.
+3. НЕ пиши «в наличии».
+4. Формат (строго HTML):
+<b>1. Модель</b>
+<i>Одно предложение, почему подходит.</i>
+{fps_instruction}
+5. В конце — одна строка: «Цены и наличие смотри по ссылкам ниже».
+"""
+        try:
+            response = await ai_client.chat.completions.create(
+                model="deepseek-chat",
+                messages=[
+                    {"role": "system", "content": "Ты называешь реальные модели без цен. HTML."},
+                    {"role": "user", "content": fallback_prompt}
+                ],
+                temperature=0.3,
+                max_tokens=1200,
+            )
+            models_text = (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            models_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
+
         links = (
-            f"<b>В наличии в бюджете до {budget} ₽ сейчас ничего не нашлось.</b>\n"
-            f"<i>Запрос: {html.escape(q)}</i>\n\n"
-            f"Проверь напрямую:\n"
-            f"• <a href=\"https://www.dns-shop.ru/search/?q={q_enc}\">DNS</a>\n"
-            f"• <a href=\"https://www.ozon.ru/search/?text={q_enc}\">Ozon</a>\n"
-            f"• <a href=\"https://market.yandex.ru/search?text={q_enc}\">Яндекс Маркет</a>"
+            f"\n\n🔗 <b>Проверить цены и наличие (сортировка по цене):</b>\n"
+            f"• <a href=\"{dns_url}\">DNS — {html.escape(category)} до {budget} ₽</a>\n"
+            f"• <a href=\"{ozon_url}\">Ozon — {html.escape(category)} до {budget} ₽</a>\n"
+            f"• <a href=\"{ym_url}\">Яндекс Маркет — {html.escape(category)} до {budget} ₽</a>"
+        )
+
+        full = (
+            f"<b>Точные цены в поиске не нашлись — вот модели под бюджет до {budget} ₽.</b>\n\n"
+            f"{models_text}"
+            f"{links}"
             f"{PROMO_TEXT}"
         )
-        return split_text(links, TELEGRAM_LIMIT)
+        return split_text(full, TELEGRAM_LIMIT)
 
     prompt = f"""
 Ты — эксперт по технике. Выбери 3–4 ЛУЧШИХ товара строго из результатов поиска ниже.
