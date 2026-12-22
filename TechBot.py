@@ -370,6 +370,46 @@ async def web_search_products(category: str, preferences: str, budget: int, stor
     return "\n".join(items[:10]), True
 
 
+def ensure_model_links(text: str, store_code: str) -> str:
+    """
+    Пост-обработка: если под моделью нет ссылки на её поиск — добавляем.
+    Ищем строки вида '<b>1. Название модели</b>' и проверяем, есть ли после них <a href=...>.
+    """
+    store_urls = {
+        "dns": "https://www.dns-shop.ru/search/?q={q}",
+        "ozon": "https://www.ozon.ru/search/?text={q}",
+        "ym": "https://market.yandex.ru/search?text={q}",
+        "any": "https://www.dns-shop.ru/search/?q={q}",
+    }
+
+    lines = text.split("\n")
+    result = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        result.append(line)
+
+        m = re.match(r'^\s*<b>\s*\d+\.\s*(.+?)</b>\s*$', line)
+        if m:
+            title = re.sub(r'<[^>]+>', '', m.group(1)).strip()
+            # смотрим следующие 4 строки, есть ли там ссылка
+            lookahead = "\n".join(lines[i + 1:i + 5]) if i + 1 < len(lines) else ""
+            if "href=" not in lookahead and title:
+                q_enc = quote(title)
+                if store_code == "any":
+                    link = (
+                        f'<a href="{store_urls["dns"].format(q=q_enc)}">DNS</a> · '
+                        f'<a href="{store_urls["ozon"].format(q=q_enc)}">Ozon</a> · '
+                        f'<a href="{store_urls["ym"].format(q=q_enc)}">Маркет</a>'
+                    )
+                else:
+                    link = f'<a href="{store_urls[store_code].format(q=q_enc)}">🔍 Найти модель</a>'
+                result.append(link)
+        i += 1
+
+    return "\n".join(result)
+
+
 async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     category = user_data.get("category", "").strip()
     budget = user_data.get("budget", 0)
@@ -443,6 +483,8 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
             models_text = (response.choices[0].message.content or "").strip()
         except Exception as e:
             models_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
+
+        models_text = ensure_model_links(models_text, store_code)
 
         links = (
             f"\n\n🔗 <b>Посмотреть все варианты с ценами:</b>\n"
@@ -674,28 +716,4 @@ async def process_store(callback: CallbackQuery, state: FSMContext):
             for part in parts:
                 await callback.message.answer(part, parse_mode="HTML")
         except asyncio.CancelledError:
-            logging.info("Поиск отменён пользователем %s", user_id)
-            raise
-
-    task = asyncio.create_task(run_search())
-    search_tasks[user_id] = task
-    task.add_done_callback(lambda _: search_tasks.pop(user_id, None))
-    await callback.answer()
-
-
-@dp.message(F.text)
-async def fallback_message(message: Message, state: FSMContext):
-    current = await state.get_state()
-    if current is None:
-        await message.answer(
-            "Похоже, опрос был сброшен (бот перезапускался).\n"
-            "Нажми /search, чтобы начать заново."
-        )
-
-
-async def main():
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+           
