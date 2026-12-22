@@ -17,7 +17,6 @@ from ddgs import DDGS
 
 logging.basicConfig(level=logging.INFO)
 
-# ---- .env ----
 env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -44,6 +43,7 @@ TELEGRAM_LIMIT = 4096
 search_tasks: dict[int, asyncio.Task] = {}
 
 NO_PREFS_WORDS = {"нет", "не важно", "неважно", "-", "без разницы", "любые", "любой"}
+GAMING_WORDS = {"игр", "игров", "фпс", "fps", "гейм", "геймплей", "киберспорт", "шутер", "cs", "dota"}
 
 
 class SearchStates(StatesGroup):
@@ -95,8 +95,12 @@ def clean_preferences(prefs: str) -> str:
     return p
 
 
+def is_gaming_request(category: str, preferences: str) -> bool:
+    text = f"{category} {preferences}".lower()
+    return any(w in text for w in GAMING_WORDS)
+
+
 def normalize_preferences(category: str, preferences: str) -> str:
-    """Переводим бытовые пожелания в товарный поисковый запрос."""
     p = (preferences or "").lower()
     cat = category.lower()
     parts = []
@@ -121,6 +125,10 @@ def normalize_preferences(category: str, preferences: str) -> str:
         if "iphone" in p or "айфон" in p:
             parts.append("iPhone")
 
+    if "ноутбук" in cat or "пк" in cat or "комп" in cat:
+        if "игров" in p or "фпс" in p or "fps" in p:
+            parts.append("игровой")
+
     if not parts:
         stop = {"хороший", "хорошая", "хорошее", "для", "и", "с", "на", "в", "до", "рублей", "руб"}
         words = [w.strip(",.!?") for w in (preferences or "").split() if w.lower() not in stop]
@@ -130,7 +138,7 @@ def normalize_preferences(category: str, preferences: str) -> str:
 
 
 async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
-    """Парсит публичную поисковую выдачу DNS: карточки + цены."""
+    """Парсит поисковую выдачу DNS: карточка + ОДНА конкретная цена."""
     url = f"https://www.dns-shop.ru/search/?q={quote(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -150,9 +158,9 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
             href = "https://www.dns-shop.ru" + m.group(1)
             if any(i["url"] == href for i in items):
                 continue
-            chunk = text[m.end():m.end() + 600]
+            chunk = text[m.end():m.end() + 800]
             pm = re.search(r'(\d[\d\s]{2,})\s*₽', chunk)
-            price = pm.group(1).replace(" ", "") + " ₽" if pm else "цена не указана"
+            price = pm.group(1).replace(" ", "") + " ₽" if pm else None
             tm = re.search(r'<span[^>]*class="[^"]*product-card__name[^"]*"[^>]*>([^<]+)</span>', chunk)
             title = tm.group(1).strip() if tm else "Товар DNS"
             items.append({"title": title, "url": href, "price": price})
@@ -165,27 +173,19 @@ async def dns_search_products(query: str, max_items: int = 6) -> list[dict]:
 
 
 async def web_search_products(category: str, preferences: str, budget: int, store_code: str) -> tuple[str, bool]:
-    """
-    Возвращает (контекст, есть_ли_товары).
-    DNS — через парсер. Ozon/Маркет — без DDG-категорий (сразу ссылки на поиск).
-    Для 'any' — пробуем DNS, если пусто, отдаём ссылки.
-    """
-    # 1) DNS
     if store_code in ("dns", "any"):
         q = f"{category} {preferences}".strip()
         dns_items = await dns_search_products(q)
         if dns_items:
-            lines = [
-                f"- {it['title']}\n  URL: {it['url']}\n  Цена: {it['price']}"
-                for it in dns_items
-            ]
+            lines = []
+            for it in dns_items:
+                price = it["price"] if it["price"] else "цена уточняется"
+                lines.append(f"- {it['title']}\n  URL: {it['url']}\n  Цена: {price}")
             return "\n".join(lines), True
 
-    # 2) Для any после пустого DNS — не идём в DDG за категориями
     if store_code in ("any", "ozon", "ym"):
         return "", False
 
-    # fallback: если выбран dns, но парсер пуст — DDG по site:dns-shop.ru
     if store_code == "dns":
         base = f"{category} {preferences}".strip()
         queries = [f"{base} site:dns-shop.ru купить", f"{base} site:dns-shop.ru цена"]
@@ -235,52 +235,63 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
     chosen_store = store_names.get(store_code, "любой магазин")
 
     search_prefs = normalize_preferences(category, preferences)
+    gaming = is_gaming_request(category, preferences)
+
     search_context, has_items = await web_search_products(category, search_prefs, budget, store_code)
+
+    fps_instruction = ""
+    if gaming:
+        fps_instruction = (
+            "\nFPS-БЛОК (ОБЯЗАТЕЛЬНО для каждой модели):\n"
+            "Дай по одной строке на популярные игры, формат:\n"
+            "<code>CS2: ~250 FPS | Cyberpunk 2077: ~70 FPS | GTA V: ~120 FPS</code>\n"
+            "(1080p, high/ultra). Значения — реалистичные ориентиры для этой модели.\n"
+        )
 
     if not has_items:
         q = f"{category} {search_prefs if search_prefs else ''} до {budget} рублей".strip()
         q_enc = quote(q)
-        links = (
-            f"<b>Карточек товаров в поиске не нашлось — но вот конкретные модели под твой бюджет.</b>\n"
-            f"<i>Запрос: {html.escape(q)}</i>\n\n"
-        )
-        # Отдаём модели с ориентировочными ценами от DeepSeek
+
         fallback_prompt = f"""
 Ты — эксперт по технике. Назови 3–4 конкретные модели категории «{category}» в бюджете до {budget} ₽.
 Пожелания: {preferences if preferences else "нет"}.
 Магазин: {chosen_store}.
 
 ПРАВИЛА:
-1. Названия моделей — реальные и конкретные (не «Категория видеокарт»).
-2. Цену давай ориентировочным диапазоном (например, 25 000–30 000 ₽) с пометкой «ориентир».
-3. Для каждой модели — ссылка на поиск по магазину с фильтром:
-   DNS: https://www.dns-shop.ru/search/?q={quote(category + ' ' + (search_prefs or ''))}
-   Ozon: https://www.ozon.ru/search/?text={quote(category + ' ' + (search_prefs or ''))}
-   Яндекс Маркет: https://market.yandex.ru/search?text={quote(category + ' ' + (search_prefs or ''))}
+1. Названия моделей — реальные и конкретные. НИКАКИХ «Категория видеокарт».
+2. Цена — ОДНА конкретная цифра (например, 38 990 ₽), БЕЗ диапазонов «от…до».
+   Это ориентир — в конце строки пометь «(ориентир)».
+3. Ссылка — на поиск по магазину с этой конкретной моделью:
+   DNS: https://www.dns-shop.ru/search/?q={q_enc}
+   Ozon: https://www.ozon.ru/search/?text={q_enc}
+   Яндекс Маркет: https://market.yandex.ru/search?text={q_enc}
 4. Формат (строго HTML):
-<b>1. Модель</b>
-<blockquote>Цена: <b>XX–XX XXX ₽</b> (ориентир) · {chosen_store}</blockquote>
+<b>1. Конкретная модель</b>
+<blockquote>Цена: <b>38 990 ₽</b> (ориентир) · {chosen_store}</blockquote>
 <i>Одно предложение, почему подходит.</i>
-<a href="ССЫЛКА">👉 Открыть поиск</a>
+<a href="ССЫЛКА">👉 Открыть</a>
+{fps_instruction}
 5. Без длинных вступлений. Только HTML.
 """
         try:
             response = await ai_client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": "Ты кратко называешь реальные модели и ориентировочные цены. HTML."},
+                    {"role": "system", "content": "Ты кратко называешь реальные модели, одну цену и FPS. HTML."},
                     {"role": "user", "content": fallback_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=1200,
+                max_tokens=1500,
             )
             fallback_text = (response.choices[0].message.content or "").strip()
         except Exception as e:
             fallback_text = f"⚠️ Ошибка при подборе: {html.escape(str(e))}"
 
-        full = links + fallback_text + (
-            "\n\n<i>Цены ориентировочные — проверяй актуальные на сайтах магазинов.</i>"
+        header = (
+            f"<b>Карточек товаров в поиске не нашлось — вот подбор моделей под бюджет.</b>\n"
+            f"<i>Запрос: {html.escape(q)}</i>\n\n"
         )
+        full = header + fallback_text + "\n\n<i>Цены ориентировочные — проверяй на сайтах магазинов.</i>"
         return split_text(full, TELEGRAM_LIMIT)
 
     prompt = f"""
@@ -295,33 +306,34 @@ async def search_best_tech(user_data: dict, store_code: str) -> list[str]:
 {search_context}
 
 ФОРМ-ФАКТОР (КРИТИЧНО):
-Если пользователь просит «в кейсе» / «TWS» / «вкладыши» — предлагай ТОЛЬКО
-TWS-наушники с зарядным кейсом. Накладные и полноразмерные наушники ЗАПРЕЩЕНЫ.
+Если просят «в кейсе» / «TWS» / «вкладыши» — только TWS-наушники с кейсом.
 
 ПРАВИЛА:
-1. Цена — из результатов, если там есть. Если цены нет — дай ориентировочный
-   диапазон по рынку РФ с пометкой «(ориентир)».
-2. Ссылка — из результатов, если это карточка товара. Если карточки нет — дай
-   ссылку на поиск по магазину с фильтром.
+1. Цена — ОДНА конкретная цифра. Из результатов, если там есть; если нет — дай
+   одну конкретную цифру-ориентир с пометкой «(ориентир)».
+   НИКАКИХ диапазонов «от 20 000 до 30 000 ₽».
+2. Ссылка — из результатов, если это карточка товара. Иначе — ссылка на поиск
+   по этой конкретной модели.
 3. НЕ выдавай заголовок категории за товар.
-4. Формат каждого товара (строго HTML):
+4. Формат (строго HTML):
 <b>1. Конкретная модель</b>
-<blockquote>Цена: <b>XX XXX ₽</b> · {chosen_store}</blockquote>
-<i>Одно короткое предложение, почему подходит.</i>
+<blockquote>Цена: <b>38 990 ₽</b> · {chosen_store}</blockquote>
+<i>Одно предложение, почему подходит.</i>
 <a href="ССЫЛКА">👉 Открыть товар</a>
+{fps_instruction}
 5. Без вступлений. В конце — одна строка итога.
-6. Только HTML-теги (<b>, <i>, <a href="...">, <blockquote>). Никакого Markdown.
+6. Только HTML (<b>, <i>, <a href="...">, <blockquote>, <code>). Никакого Markdown.
 """
 
     try:
         response = await ai_client.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram, не выдумывай ссылки."},
+                {"role": "system", "content": "Оформляй ответ строго HTML-тегами Telegram. Цены — одной цифрой, без диапазонов."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.2,
-            max_tokens=1500,
+            max_tokens=1800,
         )
         text = (response.choices[0].message.content or "").strip()
         if not text:
@@ -381,7 +393,7 @@ async def cmd_help(message: Message):
         "📋 <b>Что я умею:</b>\n"
         "• Подбирать технику по бюджету и задачам\n"
         "• Учитывать бренд и пожелания\n"
-        "• Искать актуальные цены и ссылки\n\n"
+        "• Для игровых — показывать ориентировочный FPS в играх\n\n"
         "Команды:\n"
         "/search — начать подбор техники\n"
         "/cancel — отменить текущий поиск\n"
